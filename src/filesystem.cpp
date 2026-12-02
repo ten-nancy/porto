@@ -1,5 +1,6 @@
 #include "filesystem.hpp"
 
+#include "cgroup.hpp"
 #include "common.hpp"
 #include "mount.pb.h"
 #include "util/log.hpp"
@@ -12,6 +13,13 @@ extern "C" {
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+}
+
+static TError MakeDir(const TFile &dir, const TPath &path, mode_t mode) {
+    auto error = dir.MkdirAt(path, mode);
+    if (error && error.Errno == EEXIST)
+        return OK;
+    return error;
 }
 
 static std::vector<TPath> SystemPaths = {
@@ -29,23 +37,24 @@ typedef struct {
     std::vector<std::string> Options;
     bool Cgroup1;
     bool Cgroup2;
+    uint64_t Controllers;
 } cgroupInfo;
 
 const std::vector<cgroupInfo> &getCgroupInfos() {
-    static const std::vector<cgroupInfo> cgroup = {{"cgroup2", "", {}, false, true},
-                                                   {"cgroup", "freezer", {"freezer"}, true, true},
-                                                   {"cgroup", "pids", {"pids"}, true, false},
-                                                   {"cgroup", "cpuset", {"cpuset"}, true, false},
-                                                   {"cgroup", "memory", {"memory"}, true, false},
-                                                   {"cgroup", "blkio", {"blkio"}, true, false},
-                                                   {"cgroup", "cpu,cpuacct", {"cpu", "cpuacct"}, true, false},
-                                                   {"cgroup", "cpuacct", {"cpuacct"}, false, true},
-                                                   {"cgroup", "devices", {"devices"}, true, true},
-                                                   {"cgroup", "hugetlb", {"hugetlb"}, true, true},
-                                                   {"cgroup", "net_cls,net_prio", {"net_cls", "net_prio"}, true, false},
-                                                   {"cgroup", "perf_event", {"perf_event"}, true, true},
-                                                   {"cgroup", "systemd", {"name=systemd"}, true, false},
-                                                   {"cgroup2", "unified", {}, true, false}};
+    static const std::vector<cgroupInfo> cgroup = {
+        {"cgroup2", "", {}, false, true, CGROUP2}, {"cgroup", "freezer", {"freezer"}, true, true, CGROUP_FREEZER},
+        {"cgroup", "pids", {"pids"}, true, false, CGROUP_PIDS},
+        {"cgroup", "cpuset", {"cpuset"}, true, false, CGROUP_CPUSET},
+        {"cgroup", "memory", {"memory"}, true, false, CGROUP_MEMORY},
+        {"cgroup", "blkio", {"blkio"}, true, false, CGROUP_BLKIO},
+        {"cgroup", "cpu,cpuacct", {"cpu", "cpuacct"}, true, false, CGROUP_CPU | CGROUP_CPUACCT},
+        {"cgroup", "cpuacct", {"cpuacct"}, false, true, CGROUP_CPUACCT},
+        {"cgroup", "devices", {"devices"}, true, true, CGROUP_DEVICES},
+        {"cgroup", "hugetlb", {"hugetlb"}, true, true, CGROUP_HUGETLB},
+        {"cgroup", "net_cls,net_prio", {"net_cls", "net_prio"}, true, false, CGROUP_NETCLS},
+        {"cgroup", "perf_event", {"perf_event"}, true, true, CGROUP_PERF},
+        {"cgroup", "systemd", {"name=systemd"}, true, false, CGROUP_SYSTEMD},
+        {"cgroup2", "unified", {}, true, false, CGROUP2}};
     return cgroup;
 }
 
@@ -150,31 +159,42 @@ void TBindMount::Dump(rpc::TContainerBindMount &spec) {
             spec.add_flag(TMount::FormatFlags(flag));
 }
 
-TError TBindMount::Mount(const TCred &cred, const TPath &target_root) const {
-    TFile src, dst;
-
+TError TBindMount::OpenSource(const TCred &cred, TMountFd &source) const {
+    TFile src;
     auto error = src.OpenPath(Source);
     if (error)
         return error;
 
     if (!(Attr.Set & MOUNT_ATTR_RDONLY)) {
-        auto srcFsType = src.FsType();
-        if (srcFsType == PROC_SUPER_MAGIC || srcFsType == SYSFS_MAGIC)
+        auto type = src.FsType();
+        if (type == PROC_SUPER_MAGIC || type == SYSFS_MAGIC)
             return TError(EError::Permission, "filesystem type is not allowed for write access");
     }
-
-    auto directory = src.IsDirectory();
-
-    if (!error && !ControlSource) {
+    if (!ControlSource) {
         /* not read-only means read-write, protect system directories from dac override */
-        if (!(Attr.Set & MOUNT_ATTR_RDONLY) || (directory && IsSystemPath(src.RealPath())))
+        if (!(Attr.Set & MOUNT_ATTR_RDONLY) || (src.IsDirectory() && IsSystemPath(src.RealPath())))
             error = src.WriteAccess(cred);
         else
             error = src.ReadAccess(cred);
+        if (error)
+            return TError(error, "Bindmount source {}", Source);
     }
 
+    error = source.Clone(src, TPath(), Recursive);
     if (error)
-        return TError(error, "Bindmount source {}", Source);
+        return error;
+    if (Attr.Set || Attr.Clr) {
+        error = source.SetAttr(Attr.Set, Attr.Clr, Recursive);
+        if (error)
+            return error;
+    }
+    return source.SetFlagsPropagation(Propagation | (Recursive ? MS_REC : 0));
+}
+
+TError TBindMount::Mount(TMountFd &source, const TCred &cred, const TPath &target_root) const {
+    TFile dst;
+    TError error;
+    auto directory = source.IsDirectory();
 
     TFile old_root, new_root;
     if (!target_root.IsRoot()) {
@@ -246,18 +266,7 @@ TError TBindMount::Mount(const TCred &cred, const TPath &target_root) const {
     if (new_root && !real_target.IsInside(new_root.RealPath()))
         return TError(EError::InvalidPath, "Bindmount real target {} out of root {}", real_target, target_root);
 
-    TMountFd mnt;
-    error = mnt.Clone(src, TPath(), Recursive);
-    if (!error && (Attr.Set || Attr.Clr))
-        error = mnt.SetAttr(Attr.Set, Attr.Clr, Recursive);
-    if (!error)
-        error = mnt.SetFlagsPropagation(Propagation | (Recursive ? MS_REC : 0));
-    if (!error)
-        error = mnt.Move(dst, TPath());
-    if (error)
-        return error;
-
-    return OK;
+    return source.Move(dst, TPath());
 }
 
 static TBindMount LoadBind(const runtime::TMountSpec::TBind &spec) {
@@ -276,10 +285,8 @@ static TBindMount LoadBind(const runtime::TMountSpec::TBind &spec) {
 void TMountNamespace::Load(const runtime::TMountSpec &spec) {
     Cwd = spec.cwd();
     Root = spec.root();
-    HostRoot = spec.host_root();
     RootRo = spec.root_ro();
     BindPortoSock = spec.bind_porto_sock();
-    IsolateRun = spec.isolate_run();
     RunSize = spec.run_size();
     Systemd = spec.systemd();
     BindCred.SetUid(spec.bind_uid());
@@ -296,608 +303,425 @@ void TMountNamespace::Load(const runtime::TMountSpec &spec) {
     Cgroup2 = spec.cgroup2();
     Hugetlb = spec.hugetlb();
     EnableTracefs = spec.enable_tracefs();
-    RwNetCgroups = spec.rw_net_cgroups();
-    DevSize = spec.dev_size();
     DevPtsMax = spec.devpts_max();
+    InsideUserNs = spec.inside_userns();
+    CgroupControllers = spec.cgroup_controllers();
 }
 
-TError TMountNamespace::MountRun() {
-    TPath run = "run";
-    std::vector<std::string> run_paths, subdirs;
-    std::vector<struct stat> run_paths_stat;
-    TError error;
-
-    if (run.Exists()) {
-        error = run.ListSubdirs(subdirs);
-        if (error)
-            return error;
-    }
-
-    /* We want to recreate /run dir tree with up to RUN_SUBDIR_LIMIT nodes */
-    if (subdirs.size() >= RUN_SUBDIR_LIMIT)
-        return TError("Too many subdirectories in /run!");
-
-    run_paths.reserve(RUN_SUBDIR_LIMIT);
-    for (const auto &i: subdirs) {
-        /* Skip creating special directories, we'll do it later */
-        if (i == "shm" || i == "lock")
-            continue;
-
-        run_paths.push_back(i);
-    }
-
-    for (auto i = run_paths.begin(); i != run_paths.end(); ++i) {
-        auto current = *i;
-        TPath current_path = run / current;
-
-        error = current_path.ListSubdirs(subdirs);
-        if (error)
-            return error;
-
-        if (subdirs.size() + run_paths.size() >= RUN_SUBDIR_LIMIT)
-            return TError("Too many subdirectories in /run!");
-
-        for (auto dir: subdirs)
-            run_paths.push_back(current + "/" + dir);
-    }
-
-    for (const auto &i: run_paths) {
-        struct stat current_stat;
-        TPath current_path = run / i;
-
-        error = current_path.StatStrict(current_stat);
-        if (error)
-            return error;
-
-        run_paths_stat.push_back(current_stat);
-    }
-
-    error = run.MkdirAll(0755);
+TError TMountNamespace::MountCgroupRoot(const TFile &sysFd, TMountFd &rootFd) {
+    // The new sysfs has no cgroup mounts to remove.
+    auto error = rootFd.Create(
+        "tmpfs", MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME, {"mode=755"});
     if (error)
         return error;
-
-    error = run.Mount("tmpfs", "tmpfs", MS_NOSUID | MS_NODEV | MS_STRICTATIME,
-                      {"mode=755", "size=" + std::to_string(RunSize)});
-    if (error)
-        return error;
-
-    // recreate directories
-    for (unsigned int i = 0; i < run_paths.size(); i++) {
-        TPath current = run / run_paths[i];
-        auto &current_stat = run_paths_stat[i];
-        mode_t mode = current_stat.st_mode;
-
-        /* forbid other-writable directory without sticky bit */
-        if ((mode & 01002) == 02) {
-            L("Other writable without sticky: {}", current);
-            mode &= ~02;
-        }
-
-        error = current.Mkdir(mode);
-        if (error)
-            return error;
-
-        error = current.Chown(current_stat.st_uid, current_stat.st_gid);
-        if (error)
-            return error;
-    }
-
-    return OK;
+    return rootFd.Move(sysFd, "fs/cgroup");
 }
 
-TError TMountNamespace::RemountRun() {
-    TPath run("/run"), tmp("/tmp");
-    TError error;
-
-    std::vector<TMount> mounts;
-    error = TPath::ListAllMounts(mounts);
-    if (error)
-        return error;
-
-    error = TPath(run).MoveMount(tmp);
-    if (error)
-        return error;
-
-    error = MountRun();
-    if (error)
-        return error;
-
-    TPath run_lock("/run/lock");
-    error = run_lock.MkdirAll(01777);
-    if (error)
-        return error;
-
-    error = BindMount(run_lock, run_lock, {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC, 0, 0}, false);
-    if (error)
-        return error;
-
-    TPath run_shm("/run/shm"), dev_shm("/dev/shm");
-    error = run_shm.MkdirAll(01777);
-    if (error)
-        return error;
-
-    error = dev_shm.UmountAll();
-    if (error)
-        return error;
-
-    error = BindMount(run_shm, dev_shm,
-                      {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME, MOUNT_ATTR__ATIME, 0}, false);
-    if (error)
-        return error;
-
-    for (auto it = mounts.rbegin(); it != mounts.rend(); ++it) {
-        if (!it->Target.IsInside(run) || it->Target == run || it->Target == run_lock)
-            continue;
-
-        TPath src = tmp / run.InnerPath(it->Target);
-        TPath dst = it->Target;
-
-        if (src.IsDirectoryStrict()) {
-            error = dst.MkdirAll(0755);
-            if (error)
-                return error;
-        } else {
-            error = dst.DirName().MkdirAll(0755);
-            if (error)
-                return error;
-            error = dst.Mkfile(0);
-            if (error)
-                return error;
-        }
-
-        error = src.MoveMount(dst);
-        if (error)
-            return error;
-    }
-
-    error = tmp.Umount(UMOUNT_NOFOLLOW | MNT_DETACH);
-    if (error)
-        return error;
-
-    return OK;
-}
-
-TError TMountNamespace::MountTraceFs() {
-    TError error;
-
-    TPath tracefs = "sys/kernel/tracing";
-    TPath parent_tracefs = "/sys/kernel/tracing";
-    if (!EnableTracefs || !tracefs.Exists())
-        return OK;
-
-    struct statfs st;
-    if (statfs(parent_tracefs.c_str(), &st) || st.f_type != TRACEFS_MAGIC)
-        return TError(EError::Unknown, "Tracefs is not mounted");
-
-    /* read-only bind instead for new mount to preserve read-write in host */
-    error = BindMount(parent_tracefs, tracefs, {MOUNT_ATTR_RDONLY, 0, 0}, false);
-    if (error)
-        return error;
-
-    TPath debugfs = "sys/kernel/debug";
-    if (debugfs.Exists()) {
-        /* stub with only tracing inside */
-        TMountFd mnt;
-        error = mnt.Create("tmpfs", 0, {"mode=755", "size=0"});
-        if (!error)
-            error = mnt.MkdirAt("tracing", 0700);
-        /* bind into detached mount needs move_mount to detached tree: kernel >= 6.15, attach first */
-        if (!error)
-            error = mnt.Move(TFile(), debugfs);
-        if (!error)
-            error = BindMount(tracefs, debugfs / "tracing", {MOUNT_ATTR_RDONLY, 0, 0}, false);
-        if (!error)
-            error = mnt.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
-        if (error)
-            return error;
-    }
-
-    return OK;
-}
-
-TError TMountNamespace::MountSystemd() {
+TError TMountNamespace::MountSystemd(const TFile &sysFd) {
     if (Systemd.empty())
         return OK;
 
-    TPath tmpfs = "sys/fs/cgroup";
-    TPath systemd = tmpfs / "systemd";
-    TPath systemd_rw = systemd / Systemd;
-    TError error;
-
-    error = tmpfs.UmountAll();
-    if (!error)
-        error = tmpfs.Mount("tmpfs", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV | MS_STRICTATIME, {"mode=755"});
-    if (!error)
-        error = systemd.MkdirAll(0755);
-    if (!error)
-        error = SetMountAttr(TFile(), tmpfs, {MOUNT_ATTR_RDONLY, 0, 0}, false);
-    if (!error)
-        error = systemd.Mount("cgroup", "cgroup", MS_NOSUID | MS_NOEXEC | MS_NODEV | MS_RDONLY, {"name=systemd"});
-    if (!error)
-        error = BindMount(systemd_rw, systemd_rw,
-                          {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NODEV, MOUNT_ATTR_RDONLY, 0}, false);
-
-    return error;
-}
-
-TError TMountNamespace::MountCgroups() {
-    L_DBG("rwCgroupFs {}", RwCgroupFs);
-    TError error;
-    TPath tmpfs = "sys/fs/cgroup";
-
-    error = tmpfs.UmountAll();
+    TMountFd root, systemd;
+    auto error = MountCgroupRoot(sysFd, root);
+    if (error)
+        return error;
+    error = MakeDir(root, "systemd", 0755);
+    if (error)
+        return error;
+    error = root.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
+    if (error)
+        return error;
+    error = systemd.Create("cgroup", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NODEV | MOUNT_ATTR_RDONLY,
+                           {"name=systemd"});
+    if (error)
+        return error;
+    error = systemd.Move(root, "systemd");
     if (error)
         return error;
 
-    error = tmpfs.Mount("tmpfs", "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV | MS_STRICTATIME, {"mode=755"});
+    auto path = TPath(Systemd).RelativePath("/");
+    return BindMount(systemd, path, systemd, path,
+                     {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NODEV, MOUNT_ATTR_RDONLY, 0}, false);
+}
+
+TError TMountNamespace::MountCgroups(const TFile &sysFd) {
+    TMountFd root;
+    auto error = MountCgroupRoot(sysFd, root);
     if (error)
         return error;
 
     for (const auto &cg: getCgroupInfos()) {
         if (!(Cgroup2 ? cg.Cgroup2 : cg.Cgroup1))
             continue;
+        if (!cg.Path.empty()) {
+            error = MakeDir(root, cg.Path, 0755);
+            if (error)
+                return error;
+        }
 
-        TPath cgroup = tmpfs / cg.Path;
-        error = cgroup.MkdirAll(0755);
+        bool rw =
+            RwCgroupFs && cg.Path != "net_cls,net_prio" && (!InsideUserNs || (CgroupControllers & cg.Controllers));
+        uint64_t attr = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NODEV;
+        // Keep the cgroup2 root writable until its children are mounted.
+        if (!rw && !(cg.Path.empty() && cg.Cgroup2))
+            attr |= MOUNT_ATTR_RDONLY;
+
+        TMountFd cgroup;
+        error = cgroup.Create(cg.Type, attr, cg.Options);
         if (error)
             return error;
-
-        bool rw = RwCgroupFs && (cg.Path != "net_cls,net_prio" || RwNetCgroups);
-        uint64_t flags = MS_NOSUID | MS_NOEXEC | MS_NODEV;
-        L_DBG("rw: {}", rw);
-        // The cgroup2 root is remounted read-only after mounting its children.
-        if (rw || (cg.Path.empty() && cg.Cgroup2))
-            flags |= MS_ALLOW_WRITE;
-        else
-            flags |= MS_RDONLY;
-
-        error = cgroup.Mount(cg.Type, cg.Type, flags, cg.Options);
+        error = cgroup.Move(root, cg.Path);
         if (error)
             return error;
+        if (cg.Path.empty())
+            root.Swap(cgroup);
     }
 
+    if (!Cgroup2) {
+        static const struct {
+            TPath path;
+            TPath target;
+        } symlinks[] = {
+            {"cpu", "cpu,cpuacct"},
+            {"cpuacct", "cpu,cpuacct"},
+            {"net_cls", "net_cls,net_prio"},
+            {"net_prio", "net_cls,net_prio"},
+        };
+        for (const auto &s: symlinks) {
+            auto error = root.SymlinkAt(s.path, s.target);
+            if (error)
+                return error;
+        }
+    }
+
+    if (Cgroup2 && RwCgroupFs && (!InsideUserNs || (CgroupControllers & CGROUP2)))
+        return OK;
+
+    return root.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
+}
+
+static TError MountDevPts(const TFile &dev, uint64_t max) {
+    auto error = MakeDir(dev, "pts", 0755);
+    if (error)
+        return error;
+    TMountFd pts;
+    error = pts.Create("devpts", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NOEXEC,
+                       {"newinstance", "ptmxmode=0666", "mode=620", "gid=5", "max=" + std::to_string(max)});
+    if (error)
+        return error;
+
+    error = pts.Move(dev, "pts");
+    return error;
+}
+
+static TError LinkDevFiles(const TFile &dev) {
     static const struct {
         TPath path;
         TPath target;
     } symlinks[] = {
-        {"sys/fs/cgroup/cpu", "cpu,cpuacct"},
-        {"sys/fs/cgroup/cpuacct", "cpu,cpuacct"},
-        {"sys/fs/cgroup/net_cls", "net_cls,net_prio"},
-        {"sys/fs/cgroup/net_prio", "net_cls,net_prio"},
+        {"ptmx", "pts/ptmx"},          {"fd", "/proc/self/fd"},       {"stdin", "/proc/self/fd/0"},
+        {"stdout", "/proc/self/fd/1"}, {"stderr", "/proc/self/fd/2"},
     };
-    if (!Cgroup2) {
-        for (auto &s: symlinks) {
-            error = s.path.Symlink(s.target);
-            if (error)
-                return error;
-        }
-    }
-
-    /* cgroup2 is mounted at /sys/fs/cgroup itself, keep it writable for rw cgroupfs */
-    if (Cgroup2 && RwCgroupFs && RwNetCgroups)
-        return OK;
-
-    return SetMountAttr(TFile(), tmpfs, {MOUNT_ATTR_RDONLY, 0, 0}, false);
-}
-
-TError TMountNamespace::SetupRoot() {
-    TPath dot(".");
-    TError error;
-
-    L_ACT("Setup root in {}", RootFd.RealPath());
-
-    // mount proc in root dir
-    error = ProcFd.OpenDirStrictAt(RootFd, "proc");
-    if (error) {
-        (void)RootFd.MkdirAt("proc", 0775);
-        error = ProcFd.OpenDirStrictAt(RootFd, "proc");
-    }
-    if (error)
-        return error;
-
-    error = ProcFd.Chdir();
-    if (error)
-        return error;
-
-    error = dot.Mount("proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, {});
-    if (error)
-        return error;
-
-    error = ProcFd.OpenDirStrictAt(RootFd, "proc");
-    if (error)
-        return error;
-
-    if (ProcFd.FsType() != PROC_SUPER_MAGIC)
-        return TError("Cannot open procfs");
-
-    // return back to root dir
-    error = RootFd.Chdir();
-    if (error)
-        return error;
-
-    struct {
-        TPath target;
-        std::string type;
-        unsigned long flags;
-        std::vector<std::string> opts;
-    } mounts[] = {
-        {"dev", "tmpfs", MS_NOSUID | MS_STRICTATIME, {"mode=755", "size=" + std::to_string(DevSize)}},
-        {"dev/pts", "devpts", MS_NOSUID | MS_NOEXEC,
-         {"newinstance", "ptmxmode=0666", "mode=620", "gid=5", "max=" + std::to_string(DevPtsMax)}},
-        {"sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV | MS_RDONLY, {}},
-    };
-
-    for (auto &m: mounts) {
-        auto error = m.target.MkdirAll(0755);
-        if (!error)
-            error = m.target.Mount(m.type, m.type, m.flags, m.opts);
+    for (const auto &link: symlinks) {
+        auto error = dev.SymlinkAt(link.path, link.target);
         if (error)
             return error;
     }
-
-    error = MountRun();
-    if (error)
-        return error;
-
-    if (BindPortoSock) {
-        TPath sock(PORTO_SOCKET_PATH);
-        TPath dest = dot / sock;
-
-        error = dest.Mkfile(0);
-        if (error)
-            return error;
-
-        error = dest.Bind(sock);
-        if (error)
-            return error;
-    }
-
-    struct {
-        TPath path;
-        mode_t mode;
-    } dirs[] = {
-        {"run/lock", 01777},
-        {"run/shm", 01777},
-        {"dev/shm", 01777},
-    };
-
-    for (auto &d: dirs) {
-        error = d.path.Mkdir(d.mode);
-        if (error)
-            return error;
-    }
-
-    struct {
-        TPath path;
-        TPath target;
-    } symlinks[] = {
-        {"dev/ptmx", "pts/ptmx"},          {"dev/fd", "/proc/self/fd"},       {"dev/stdin", "/proc/self/fd/0"},
-        {"dev/stdout", "/proc/self/fd/1"}, {"dev/stderr", "/proc/self/fd/2"},
-    };
-
-    for (auto &s: symlinks) {
-        error = s.path.Symlink(s.target);
-        if (error)
-            return error;
-    }
-
-    if (Hugetlb) {
-        TPath path("dev/hugepages");
-        error = path.Mkdir(0755);
-        if (error)
-            return error;
-        error = path.Mount("hugetlbfs", "hugetlbfs", MS_NOSUID | MS_NODEV, {"mode=01777"});
-        if (error)
-            return error;
-    }
-
-    struct {
-        TPath dst;
-        TPath src;
-        TMountAttr attr;
-    } binds[] = {
-        {"run/lock", "run/lock", {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC, 0, 0}},
-        {"dev/shm", "run/shm", {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME, MOUNT_ATTR__ATIME, 0}},
-    };
-
-    for (auto &b: binds) {
-        error = BindMount(b.src, b.dst, b.attr, false);
-        if (error)
-            return error;
-    }
-
-    error = MountTraceFs();
-    if (error)
-        L_WRN("Cannot mount tracefs: {}", error);
-
     return OK;
 }
 
-TError TMountNamespace::ProtectProc() {
-    TError error;
-
-    std::vector<TPath> proc_ro = {
-        "sysrq-trigger",
-        "irq",
-        "bus",
-        "sys",
-    };
-
-    error = ProcFd.Chdir();
+/* Create proc/sys before removing the inherited mounts used by mount_too_revealing(). */
+TError TMountNamespace::MakeProcSys(TMountFd &procFd, TMountFd &sysFd, bool writableSys) {
+    auto error = procFd.Create("proc", MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NOSUID, {});
     if (error)
         return error;
 
-    for (auto &path: proc_ro) {
-        error = BindMount(path, path, {MOUNT_ATTR_RDONLY, 0, 0}, false);
+    std::vector<std::string> props;
+    uint64_t attr = MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC | MOUNT_ATTR_NOSUID;
+    if (!writableSys) {
+        attr |= MOUNT_ATTR_RDONLY;
+        props.emplace_back("ro");
+    }
+    return sysFd.Create("sysfs", attr, props);
+}
+
+TError TMountNamespace::OpenRoot(TMountFd &rootFd) {
+    auto error = rootFd.OpenDir(Root);
+    if (error || Root.IsRoot())
+        return error;
+
+    if (!rootFd.IsMountPoint() || InsideUserNs) {
+        TMountFd mount;
+        error = mount.Clone(rootFd, "", true);
+        if (error)
+            return error;
+
+        error = mount.Move(rootFd, "");
+        if (error)
+            return error;
+        rootFd.Swap(mount);
+    }
+
+    error = rootFd.SetAttr(0, MOUNT_ATTR_NOSUID, false);
+    if (error && InsideUserNs && error.Errno == EPERM)
+        return OK;
+    return error;
+}
+
+/* Remove inherited system mounts before applying root_readonly and mounting replacements. */
+TError TMountNamespace::CleanRoot(const TMountFd &rootFd) {
+    // umount has no fd-relative form. Locked inherited mounts remain underneath replacements.
+    auto error = rootFd.Chdir();
+    if (error)
+        return error;
+    for (auto path: {"proc", "sys", "dev", "run"}) {
+        error = TPath(path).UmountAll();
+        if (error)
+            return error;
+    }
+    error = TPath("/").Chdir();
+    if (error)
+        return error;
+    if (RootRo)
+        return rootFd.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
+    return OK;
+}
+
+/* Inside userns, portod supplies the mount with device nodes already populated. */
+TError TMountNamespace::MountDev(const TFile &rootFd, TMountFd &devFd) {
+    auto error = MakeDir(rootFd, "dev", 0755);
+    if (error)
+        return error;
+
+    error = devFd.Move(rootFd, "dev");
+    if (error)
+        return error;
+
+    error = MountDevPts(devFd, DevPtsMax);
+    if (error)
+        return error;
+
+    error = MakeDir(devFd, "shm", 01777);
+    if (error)
+        return error;
+
+    error = LinkDevFiles(devFd);
+    if (error)
+        return error;
+
+    if (InsideUserNs || !Hugetlb)
+        return OK;
+    TMountFd huge;
+    error = MakeDir(devFd, "hugepages", 0755);
+    if (error)
+        return error;
+
+    error = huge.Create("hugetlbfs", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV, {"mode=01777"});
+    if (error)
+        return error;
+
+    error = huge.Move(devFd, "hugepages");
+    return error;
+}
+
+TError TMountNamespace::MountRun(const TFile &rootFd, const TFile &devFd, TMountFd &portoSock) {
+    TMountFd run;
+    auto error = MakeDir(rootFd, "run", 0755);
+    if (error)
+        return error;
+
+    error = run.Create("tmpfs", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME,
+                       {"mode=755", "size=" + std::to_string(RunSize)});
+    if (error)
+        return error;
+
+    error = run.Move(rootFd, "run");
+    if (error)
+        return error;
+
+    error = MakeDir(run, "lock", 01777);
+    if (error)
+        return error;
+
+    error =
+        BindMount(run, "lock", run, "lock", {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC, 0, 0}, false);
+    if (error)
+        return error;
+
+    error = MakeDir(run, "shm", 01777);
+    if (error)
+        return error;
+
+    error = BindMount(run, "shm", devFd, "shm",
+                      {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME, MOUNT_ATTR__ATIME, 0}, false);
+    if (error)
+        return error;
+
+    if (portoSock) {
+        TPath path = TPath("/run").InnerPath(PORTO_SOCKET_PATH, false);
+        error = run.MkfileAt(path, 0);
+        if (error)
+            return error;
+
+        error = portoSock.Move(run, path);
+    }
+    return error;
+}
+
+TError TMountNamespace::MountProcSys(const TFile &rootFd, TMountFd &procFd, TMountFd &sysFd) {
+    for (auto mount: {std::make_pair("proc", &procFd), std::make_pair("sys", &sysFd)}) {
+        auto error = MakeDir(rootFd, mount.first, 0755);
+        if (error)
+            return error;
+
+        error = mount.second->Move(rootFd, mount.first);
         if (error)
             return error;
     }
 
-    error = BindMount("/dev/null", "kcore", {MOUNT_ATTR_RDONLY, 0, 0}, false);
+    if (!InsideUserNs) {
+        auto error = ProtectProc(rootFd, procFd);
+        if (error)
+            return error;
+    }
+    if (MountCgroupFs)
+        return MountCgroups(sysFd);
+    return MountSystemd(sysFd);
+}
+
+TError TMountNamespace::MountTraceFs(const TFile &sysFd, TMountFd &traceFd) {
+    if (!traceFd)
+        return OK;
+    if (traceFd.FsType() != TRACEFS_MAGIC)
+        return TError(EError::Unknown, "Tracefs is not mounted");
+
+    auto error = traceFd.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
     if (error)
         return error;
 
-    error = RootFd.Chdir();
+    error = traceFd.Move(sysFd, "kernel/tracing");
+    if (error)
+        return error;
+    if (!sysFd.ExistsAt("kernel/debug"))
+        return OK;
+
+    // Linux 5.15 requires attaching the tmpfs before adding its tracing submount.
+    TMountFd debug;
+    error = debug.Create("tmpfs", 0, {"mode=755", "size=0"});
     if (error)
         return error;
 
+    error = debug.MkdirAt("tracing", 0700);
+    if (error)
+        return error;
+
+    error = debug.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
+    if (error)
+        return error;
+
+    error = debug.Move(sysFd, "kernel/debug");
+    if (error)
+        return error;
+
+    return BindMount(traceFd, "", debug, "tracing", {MOUNT_ATTR_RDONLY, 0, 0}, false);
+}
+
+TError TMountNamespace::ProtectProc(const TFile &rootFd, const TFile &procFd) {
+    for (auto path: {"sysrq-trigger", "irq", "bus", "sys"}) {
+        auto error = BindMount(procFd, path, procFd, path, {MOUNT_ATTR_RDONLY, 0, 0}, false);
+        if (error)
+            return error;
+    }
+
+    return BindMount(rootFd, "dev/null", procFd, "kcore", {MOUNT_ATTR_RDONLY, 0, 0}, false);
+}
+
+TError TMountNamespace::OpenBindSources(std::vector<std::pair<const TBindMount *, TMountFd>> &sources) const {
+    for (const auto &bind: BindMounts) {
+        sources.emplace_back(&bind, TMountFd());
+        auto error = bind.OpenSource(BindCred, sources.back().second);
+        if (error)
+            return error;
+    }
     return OK;
 }
 
 TError TMountNamespace::Setup() {
-    TPath dot(".");
-    TError error;
+    TMountFd rootFd, traceFd, portoSock;
+    std::vector<std::pair<const TBindMount *, TMountFd>> sources;
 
-    // remount as slave to receive propagations from parent namespace
-    error = SetMountAttr(TFile(), "/", {0, 0, MS_SLAVE}, true);
+    auto error = SetMountAttr(TFile(), "/", {0, 0, MS_SLAVE}, true);
     if (error)
         return error;
 
-    error = RootFd.OpenDir(Root);
-    if (error)
-        return error;
-
-    error = RootFd.Chdir();
-    if (error)
-        return error;
-
-    // new root must be a different mounts
-    if (!Root.IsRoot() && !RootFd.IsMountPoint()) {
-        error = dot.Bind(dot, MS_REC);
+    if (EnableTracefs) {
+        error = traceFd.Clone(TFile(), "/sys/kernel/tracing", false);
         if (error)
-            return error;
-        error = RootFd.OpenDir(Root);
-        if (error)
-            return error;
-        error = RootFd.Chdir();
+            L_WRN("Cannot clone tracefs: {}", error);
+    }
+
+    if (BindPortoSock) {
+        error = portoSock.Clone(TFile(), PORTO_SOCKET_PATH, false);
         if (error)
             return error;
     }
 
-    // allow suid binaries at root volume
-    if (!Root.IsRoot()) {
-        error = SetMountAttr(TFile(), dot, {0, MOUNT_ATTR_NOSUID, 0}, false);
+    if (!ProcMount) {
+        error = MakeProcSys(ProcMount, SysMount, false);
         if (error)
             return error;
     }
 
-    if (RootRo) {
-        error = SetMountAttr(TFile(), dot, {MOUNT_ATTR_RDONLY, 0, 0}, false);
+    error = OpenRoot(rootFd);
+    if (error)
+        return error;
+
+    error = OpenBindSources(sources);
+    if (error)
+        return error;
+
+    error = CleanRoot(rootFd);
+    if (error)
+        return error;
+
+    error = MountDev(rootFd, DevMount);
+    if (error)
+        return error;
+
+    error = MountRun(rootFd, DevMount, portoSock);
+    if (error)
+        return error;
+
+    error = MountProcSys(rootFd, ProcMount, SysMount);
+    if (error)
+        return error;
+
+    error = MountTraceFs(SysMount, traceFd);
+    if (error)
+        L_WRN("Cannot mount tracefs: {}", error);
+
+    for (auto &bind: sources) {
+        error = bind.first->Mount(bind.second, BindCred, Root);
         if (error)
             return error;
     }
-
-    // remount proc in pid-ns
-    TPath proc("/proc");
-
-    error = proc.UmountAll();
+    error = rootFd.Chdir();
     if (error)
         return error;
-
-    error = proc.Mount("proc", "proc", MS_NOEXEC | MS_NOSUID | MS_NODEV, {});
-    if (error)
-        return error;
-
-    error = ProcFd.OpenDirStrict(proc);
-    if (error)
-        return error;
-
-    if (ProcFd.FsType() != PROC_SUPER_MAGIC)
-        return TError("Cannot open procfs");
-
-    if (HostRoot.IsRoot()) {
-        error = TPath("/sys/fs/cgroup").UmountAll();
-        if (error)
-            return error;
-
-        error = TPath("/sys/fs/pstore").UmountAll();
-        if (error)
-            return error;
-
-        error = TPath("/sys/kernel/security").UmountAll();
-        if (error)
-            return error;
-
-        error = TPath(PORTO_CONTAINERS_KV).UmountAll();
-        if (error)
-            return error;
-
-        error = TPath(PORTO_VOLUMES_KV).UmountAll();
-        if (error)
-            return error;
-
-        error = TPath(PORTO_NBD_KV).UmountAll();
-        if (error)
-            return error;
-    }
-
-    if (Root.IsRoot()) {
-        // always mount new sysfs
-        TPath sys("/sys");
-
-        error = sys.UmountAll();
-        if (error)
-            return error;
-
-        error = sys.Mount("sysfs", "sysfs", MS_RDONLY | MS_NOSUID | MS_NOEXEC | MS_NODEV, {});
-        if (error)
-            return error;
-
-        TPath tracefs = "/sys/kernel/tracing";
-        if (EnableTracefs && tracefs.Exists()) {
-            error = tracefs.Mount("none", "tracefs", MS_NOEXEC | MS_NOSUID | MS_NODEV, {"mode=755"});
-            if (error && error.Errno != EBUSY)
-                L_SYS("Cannot mount tracefs: {}", error);
-        }
-
-        if (IsolateRun) {
-            error = RemountRun();
-            if (error)
-                return error;
-        }
-    } else {
-        error = SetupRoot();
-        if (error)
-            return error;
-    }
-
-    /* Open writable sysctl for later setup */
-    error = ProcSysFd.OpenDirStrictAt(ProcFd, "sys");
-    if (error)
-        return error;
-
-    error = ProtectProc();
-    if (error)
-        return error;
-
-    if (MountCgroupFs)
-        error = MountCgroups();
-    else
-        error = MountSystemd();
-
-    if (error)
-        return error;
-
-    for (const auto &bind: BindMounts) {
-        error = bind.Mount(BindCred, Root);
-        if (error)
-            return error;
-    }
 
     if (!Root.IsRoot()) {
-        error = RootFd.PivotRoot();
+        error = rootFd.PivotRoot();
         if (error)
             return error;
     }
-
     for (const auto &link: Symlink) {
         error = CreateSymlink(link.first, link.second);
         if (error)
             return error;
     }
-
-    // remount as shared: subcontainers will get propgation from us
-    return SetMountAttr(TFile(), dot, {0, 0, MS_SHARED}, true);
+    // Userns enables shared propagation after installing the locked tree.
+    // MS_SLAVE preserves unbindable mounts; their recursive clone will fail at startup.
+    return rootFd.SetPropagation(InsideUserNs ? MS_SLAVE : MS_SHARED, true);
 }
 
 TError TMountNamespace::Enter(pid_t pid) {
@@ -992,16 +816,22 @@ TError TMountNamespace::CreateSymlink(const TPath &symlink, const TPath &target)
             TPath sym_next = ".next_" + sym_name.ToString();
             (void)dir.UnlinkAt(sym_next);
             error = dir.SymlinkAt(sym_next, tgt);
-            if (!error)
-                error = dir.ChownAt(sym_next, BindCred);
-            if (!error)
-                error = dir.RenameAt(sym_next, sym_name);
+            if (error)
+                return error;
+
+            error = dir.ChownAt(sym_next, BindCred);
+            if (error)
+                return error;
+
+            error = dir.RenameAt(sym_next, sym_name);
         }
     } else {
         L_ACT("symlink {} to {}", sym, tgt);
         error = dir.SymlinkAt(sym_name, tgt);
-        if (!error)
-            error = dir.ChownAt(sym_name, BindCred);
+        if (error)
+            return error;
+
+        error = dir.ChownAt(sym_name, BindCred);
     }
 
     return error;

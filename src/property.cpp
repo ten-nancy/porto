@@ -699,33 +699,33 @@ public:
         : TProperty(P_USER, EProperty::USER, "Start command with given user")
     {}
     TError Get(std::string &value) const override {
-        value = CT->TaskCred.User();
+        value = CL->ResolveUser(CT->TaskCred);
         return OK;
     }
     TError Set(const std::string &value) override {
         TCred cred;
-        TError error = cred.Init(value);
-        if (error) {
-            cred.SetGid(CT->TaskCred.GetGid());
-            uid_t newUid;
-            error = UserId(value, newUid);
-            if (error)
-                return error;
-            cred.SetUid(newUid);
-        } else if (CT->HasProp(EProperty::GROUP))
+        auto error = CL->ResolveUser(value, cred);
+        if (error)
+            return error;
+        if (cred.GetGid() == NoGroup || CT->HasProp(EProperty::GROUP))
             cred.SetGid(CT->TaskCred.GetGid());
         CT->TaskCred = cred;
         CT->SetProp(EProperty::USER);
         return OK;
     }
     TError Start(void) override {
-        if (CT->OsMode)
+        if (CT->OsMode && !CT->InsideUserNs())
             CT->TaskCred.SetUid(RootUser);
         return OK;
     }
 
+    TError Save(std::string &value) override {
+        value = CT->TaskCred.User();
+        return OK;
+    }
+
     void Dump(rpc::TContainerSpec &spec) const override {
-        spec.set_user(CT->TaskCred.User());
+        spec.set_user(CL->ResolveUser(CT->TaskCred));
     }
 
     bool Has(const rpc::TContainerSpec &spec) const override {
@@ -743,12 +743,12 @@ public:
         : TProperty(P_GROUP, EProperty::GROUP, "Start command with given group")
     {}
     TError Get(std::string &value) const override {
-        value = CT->TaskCred.Group();
+        value = CL->ResolveGroup(CT->TaskCred);
         return OK;
     }
     TError Set(const std::string &value) override {
         gid_t newGid;
-        TError error = GroupId(value, newGid);
+        auto error = CL->ResolveGroup(value, newGid);
         if (error)
             return error;
         CT->TaskCred.SetGid(newGid);
@@ -756,13 +756,18 @@ public:
         return OK;
     }
     TError Start(void) override {
-        if (CT->OsMode)
+        if (CT->OsMode && !CT->InsideUserNs())
             CT->TaskCred.SetGid(RootGroup);
         return OK;
     }
 
+    TError Save(std::string &value) override {
+        value = CT->TaskCred.Group();
+        return OK;
+    }
+
     void Dump(rpc::TContainerSpec &spec) const override {
-        spec.set_group(CT->TaskCred.Group());
+        spec.set_group(CL->ResolveGroup(CT->TaskCred));
     }
 
     bool Has(const rpc::TContainerSpec &spec) const override {
@@ -1340,9 +1345,14 @@ public:
             value != "docker" && value != "fuse")
             return TError(EError::InvalidValue, "Unknown: {}", value);
 
-        // TODO: Restore the legacy virt_mode=fuse alias when enable_fuse is implemented.
-        if (value == "fuse")
-            return TError(EError::NotSupported, "virt_mode=fuse is not supported");
+        if (value == "fuse") {
+            auto error = CT->EnableFuse(true);
+            if (error)
+                return error;
+            L_TAINT("virt_mode=fuse is deprecated, use enable_fuse instead");
+        }
+        if (CT->UserNs && (value == "host" || value == "job"))
+            return TError(EError::InvalidValue, "userns=true incompatible with virt_mode");
 
         CT->OsMode = false;
         CT->JobMode = false;
@@ -1388,7 +1398,6 @@ public:
     }
 } static VirtMode;
 
-// TODO: Restore userns implementation behind the retained property and protobuf interface.
 class TUserNs: public TProperty {
 public:
     TUserNs()
@@ -1399,14 +1408,24 @@ public:
         return Set(false);
     }
 
+    TError Start() override {
+        if (CT->Fuse && !CT->HasProp(EProperty::USERNS) && !CT->InsideUserNs())
+            return Set(true);
+        return OK;
+    }
+
     TError Get(std::string &value) const override {
-        value = "false";
+        value = BoolToString(CT->UserNs);
         return OK;
     }
 
     TError Set(bool value) {
-        if (value)
-            return TError(EError::NotSupported, "User namespaces are not supported");
+        if (value && (CT->HostMode || CT->JobMode))
+            return TError(EError::InvalidValue, "userns=true incompatible with virt_mode");
+        if (value && CT->Parent && CT->Parent->InsideUserNs())
+            return TError(EError::InvalidValue, "nested userns is not supported");
+
+        CT->UserNs = value;
         CT->SetProp(EProperty::USERNS);
         return OK;
     }
@@ -1419,16 +1438,8 @@ public:
         return Set(val);
     }
 
-    TError Restore(const std::string &value) override {
-        auto error = Set(value);
-        // Unsupported properties are skipped on restore; do not discard isolation.
-        if (error.Error == EError::NotSupported)
-            error.Error = EError::InvalidValue;
-        return error;
-    }
-
     void Dump(rpc::TContainerSpec &spec) const override {
-        spec.set_userns(false);
+        spec.set_userns(CT->UserNs);
     }
 
     bool Has(const rpc::TContainerSpec &spec) const override {
@@ -1491,27 +1502,29 @@ public:
     }
 } static UnshareOnExec;
 
-// TODO: Restore enable_fuse implementation behind the retained property and protobuf interface.
 class TEnableFuse: public TProperty {
 public:
     TEnableFuse()
-        : TProperty(P_ENABLE_FUSE, EProperty::ENABLE_FUSE, "Aborts fuse connections and unmounts fuse filesystems")
+        : TProperty(P_ENABLE_FUSE, EProperty::ENABLE_FUSE, "Enable FUSE device access and implicit user namespace")
     {}
 
     TError Reset() override {
         return Set(false);
     }
 
+    TError Start() override {
+        if (CT->Fuse)
+            return Set(true);
+        return OK;
+    }
+
     TError Get(std::string &value) const override {
-        value = "false";
+        value = BoolToString(CT->Fuse);
         return OK;
     }
 
     TError Set(bool value) {
-        if (value)
-            return TError(EError::NotSupported, "enable_fuse is not supported");
-        CT->SetProp(EProperty::ENABLE_FUSE);
-        return OK;
+        return CT->EnableFuse(value);
     }
 
     TError Set(const std::string &value) override {
@@ -1523,14 +1536,18 @@ public:
     }
 
     TError Restore(const std::string &value) override {
-        auto error = Set(value);
+        bool val;
+        auto error = StringToBool(value, val);
+        if (error)
+            return error;
+        error = CT->EnableFuse(val, true);
         if (error.Error == EError::NotSupported)
             error.Error = EError::InvalidValue;
         return error;
     }
 
     void Dump(rpc::TContainerSpec &spec) const override {
-        spec.set_enable_fuse(false);
+        spec.set_enable_fuse(CT->Fuse);
     }
 
     bool Has(const rpc::TContainerSpec &spec) const override {
@@ -2001,8 +2018,6 @@ public:
     TError Set(TMultiTuple &val) {
         TNetEnv NetEnv;
         NetEnv.Parent = CT->Parent;
-        NetEnv.CallerPid = CL->Pid;
-        L_DBG("NetEnv.CallerPid {}", NetEnv.CallerPid);
         TMultiTuple dummyXVlan, dummyProperties;
         TError error = NetEnv.ParseNet(val, dummyXVlan, dummyProperties);
         if (error)
@@ -2884,52 +2899,42 @@ public:
     }
 
     TError Get(std::string &value) const override {
-        value = CT->Devices.Format();
+        value = CT->Devices.Format(*CL);
+        return OK;
+    }
+
+    TError Save(std::string &value) override {
+        value = CT->Devices.Format(SystemClient);
         return OK;
     }
 
     TError Set(const std::string &value) override {
-        TDevices devices;
-
         // reset to default + extra + parent devices if empty string is given by user
         if (value.empty()) {
             CT->Devices = TDevices();
             CT->ClearProp(EProperty::DEVICE_CONF);
-        } else {
-            TError error = devices.Parse(value, CL->Cred);
-            if (error)
-                return error;
-
-            if (devices.NeedCgroup) {
-                error = CT->EnableControllers(CGROUP_DEVICES);
-                if (error)
-                    return error;
-            }
-            error = CT->SetDeviceConf(devices, false);
-            if (error)
-                return error;
+            return OK;
         }
 
-        return OK;
+        TDevices devices;
+        auto error = devices.Parse(value, *CL);
+        if (error)
+            return error;
+        return CT->SetDeviceConf(devices, false);
     }
 
     TError SetIndexed(const std::string &index, const std::string &value) override {
         TDevices devices;
-        TError error = devices.Parse(index + " " + value, CL->Cred);
+        auto error = devices.Parse(index + " " + value, *CL);
         if (error)
             return error;
-        if (devices.NeedCgroup) {
-            error = CT->EnableControllers(CGROUP_DEVICES);
-            if (error)
-                return error;
-        }
         return CT->SetDeviceConf(devices, true);
     }
 
     void Dump(rpc::TContainerSpec &spec) const override {
         auto out = spec.mutable_devices();
         for (auto dev: CT->Devices.Devices)
-            dev.Dump(*out->add_device());
+            dev.Dump(*out->add_device(), *CL);
     }
 
     bool Has(const rpc::TContainerSpec &spec) const override {
@@ -2938,14 +2943,10 @@ public:
 
     TError Load(const rpc::TContainerSpec &spec) override {
         TDevices devices;
-        TError error;
-        error = CT->EnableControllers(CGROUP_DEVICES);
-        if (error)
-            return error;
         devices.NeedCgroup = true;
         devices.Devices.resize(spec.devices().device_size());
         for (int i = 0; i < spec.devices().device_size(); i++) {
-            error = devices.Devices[i].Load(spec.devices().device(i), CL->Cred);
+            auto error = devices.Devices[i].Load(spec.devices().device(i), *CL);
             if (error)
                 return error;
         }
@@ -2976,7 +2977,6 @@ public:
 
         CT->DevicesExplicit = val;
         CT->SetProp(EProperty::DEVICE_CONF_EXPLICIT);
-
         return OK;
     }
 
@@ -2990,7 +2990,7 @@ public:
 
     TError Load(const rpc::TContainerSpec &spec) override {
         CT->DevicesExplicit = spec.devices_explicit();
-        CT->SetProp(EProperty::DEVICE_CONF);
+        CT->SetProp(EProperty::DEVICE_CONF_EXPLICIT);
         return OK;
     }
 } static DevicesExplicit;

@@ -53,7 +53,7 @@ try:
         a.Destroy()
 
 
-    def CheckCgroupfsRw(is_os, enable_net_cgroups=False):
+    def CheckCgroupfsRw(is_os):
         if is_os:
             ExpectEq(porto.exceptions.PermissionError,
                      Catch(conn.Run, 'a', cgroupfs='rw', wait=0, root_volume={'layers': ['ubuntu-noble']}))
@@ -62,6 +62,11 @@ try:
                      virt_mode=('os' if is_os else 'app'), wait=0, root_volume={'layers': ['ubuntu-noble']})
         a.Wait(100)
         ExpectIn(a['state'], ('running', 'meta'))
+
+        if USE_CGROUP2:
+            with RunContainer(conn, 'a/b', wait=30, virt_mode='job', isolate=False,
+                              command='sh -ec "mkdir /sys/fs/cgroup/porto-test; rmdir /sys/fs/cgroup/porto-test"') as ct:
+                ExpectEq(ct['exit_status'], '0')
 
         b = conn.Run('a/b', wait=5, virt_mode='job', isolate=False, command='cat /proc/self/cgroup')
         ExpectEq('0', b['exit_code'])
@@ -83,10 +88,7 @@ try:
             b = conn.Run('a/b', wait=5, virt_mode='job', isolate=False,
                          command='bash -c "mkdir /sys/fs/cgroup/net_cls/test && rmdir /sys/fs/cgroup/net_cls/test"')
 
-            if enable_net_cgroups:
-                ExpectEq('0', b['exit_code'])
-            else:
-                ExpectNe('0', b['exit_code'])
+            ExpectNe('0', b['exit_code'])
             b.Destroy()
 
         a.Destroy()
@@ -124,14 +126,6 @@ try:
     CheckCgroupfsNone()
     CheckCgroupfsRo()
     CheckCgroupfsRw(is_os=False)
-
-    ConfigurePortod('test-cgroupns', """
-    container {
-        enable_rw_cgroupfs: true
-        enable_rw_net_cgroups: true
-    }""")
-
-    CheckCgroupfsRw(is_os=False, enable_net_cgroups=True)
 
     if not USE_CGROUP2:
         # check link_memory_writeback_blkio

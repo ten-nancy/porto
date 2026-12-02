@@ -1,22 +1,22 @@
-#include <iostream>
-#include <sstream>
-#include <fstream>
 #include <cerrno>
 #include <chrono>
+#include <fstream>
+#include <iostream>
+#include <sstream>
 
 #include "libporto.hpp"
 #include "test.hpp"
 
 extern "C" {
+#include <fts.h>
+#include <string.h>
 #include <sys/ptrace.h>
 #include <sys/wait.h>
-#include <string.h>
 #include <unistd.h>
-#include <fts.h>
 }
 
-using std::cout;
 using std::cerr;
+using std::cout;
 using std::endl;
 
 using std::string;
@@ -26,8 +26,8 @@ using std::ofstream;
 
 using std::unique_ptr;
 
-using std::chrono::steady_clock;
 using std::chrono::seconds;
+using std::chrono::steady_clock;
 
 /*
 Return
@@ -61,8 +61,8 @@ int attack(int selfPid, int targetPid, seconds timeout = seconds(3)) {
 
     stringstream ss;
     ss << "/proc/" << targetPid << "/fd";
-    char *paths[] = { const_cast<char *>(ss.str().c_str()), nullptr };
-    unique_ptr<FTS, int(*)(FTS*)> fts(fts_open(paths, FTS_PHYSICAL, nullptr), fts_close);
+    char *paths[] = {const_cast<char *>(ss.str().c_str()), nullptr};
+    unique_ptr<FTS, int (*)(FTS *)> fts(fts_open(paths, FTS_PHYSICAL, nullptr), fts_close);
     if (!fts) {
         cerr << "fts_open(" << ss.str() << "): " << strerror(errno) << endl;
         return 2;
@@ -73,7 +73,7 @@ int attack(int selfPid, int targetPid, seconds timeout = seconds(3)) {
     while (true) {
         FTSENT *ent = fts_read(fts.get());
         if (ent == nullptr) {
-            if(errno == 0) {
+            if (errno == 0) {
                 break;
             } else {
                 cerr << "fts_read(): " << strerror(errno) << endl;

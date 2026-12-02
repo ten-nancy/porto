@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "device.hpp"
 #include "env.hpp"
 #include "filesystem.hpp"
@@ -28,7 +30,6 @@ struct TTaskRun {
     TUnixSocket Sock{TaskSocketFd};
     TMountNamespace Mnt;
     TEnv Env;
-    TUlimit Ulimit;
     TCred Cred;
     TFile PortoInit;
     TSeccompProfile Seccomp;
@@ -36,19 +37,23 @@ struct TTaskRun {
     TSessionInfo SessionInfo;
     TStreams Streams;
 
-    TError ReportPid(TaskMsg type) {
+    TError SendCode(TaskMsg code) {
+        return Sock.SendInt(int(code));
+    }
+
+    TError ReportPid(TaskMsg code) {
         TPidFd pidFd;
         auto error = pidFd.Open(GetPid());
         if (error)
             return error;
-        error = Sock.SendInt(int(type));
+        error = SendCode(code);
         if (error)
             return error;
         return Sock.SendPidFd(pidFd);
     }
 
     TError ReportError(const TError &error) {
-        auto sent = Sock.SendInt(int(TaskMsg::Error));
+        auto sent = SendCode(TaskMsg::Error);
         if (sent)
             return sent;
         sent = Sock.SendError(error);
@@ -73,6 +78,10 @@ struct TTaskRun {
         std::set<int> seen;
         if (Spec.has_pid_fd() && Spec.pid_fd() < 0)
             return TError("Invalid task descriptor index {}", Spec.pid_fd());
+
+        if (Spec.has_net_fd() && Spec.net_fd() < 0)
+            return TError("Invalid task descriptor index {}", Spec.net_fd());
+
         for (int fd: {Spec.pid_fd(), Spec.net_fd(), Spec.init_fd(), Spec.log_fd()}) {
             if (fd < -1 || (fd >= 0 && (size_t(fd) >= Files.size() || !Files[fd] || !seen.insert(fd).second)))
                 return TError("Invalid task descriptor index {}", fd);
@@ -110,9 +119,6 @@ struct TTaskRun {
             if (error)
                 return error;
         }
-        error = Ulimit.Parse(Spec.ulimit());
-        if (error)
-            return error;
         if (Spec.has_seccomp()) {
             error = Seccomp.Parse(Spec.seccomp());
             if (error)
@@ -122,21 +128,27 @@ struct TTaskRun {
     }
 
     TError AttachCgroups() {
+        auto pid = GetPid();
+
         for (const auto &path: Spec.cgroup_procs()) {
             TFile file;
             auto error = file.OpenWrite(path);
             if (error)
                 return error;
 
-            error = file.WriteAll(std::to_string(GetPid()));
+            error = file.WriteAll(std::to_string(pid));
             if (error)
                 return error;
         }
-        if (!Spec.resctrl_group().empty()) {
+        if (Spec.has_resctrl_group()) {
             TFile file;
             auto error = file.OpenWrite(TPath("/sys/fs/resctrl") / Spec.resctrl_group() / "tasks");
-            if (!error)
-                error = file.WriteAll(std::to_string(GetPid()));
+            if (error) {
+                L_ERR("Failed attach to resctrl: {}", error);
+                return OK;
+            }
+
+            error = file.WriteAll(std::to_string(pid));
             if (error)
                 L_ERR("Failed attach to resctrl: {}", error);
         }
@@ -202,7 +214,7 @@ struct TTaskRun {
         return OK;
     }
 
-    TError EnterParent(const TPidFd &parent, bool inheritNetwork, bool &differentPidNs) {
+    TError EnterParent(const TPidFd &parent, bool &differentPidNs) {
         TFile proc, cwd;
         auto error = parent.OpenProcFd(proc);
         if (error)
@@ -216,39 +228,69 @@ struct TTaskRun {
             return error;
 
         int namespaces = CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWCGROUP;
-        if (inheritNetwork)
-            namespaces |= CLONE_NEWNET;
-        if (setns(parent.PidFd.Fd, namespaces))
-            return TError::System("Cannot enter parent namespaces");
+        if ((Spec.mount().inside_userns() && !Spec.userns()))
+            namespaces |= CLONE_NEWUSER;
+        error = parent.SetNs(namespaces);
+        if (error)
+            return error;
 
         return cwd.Chdir();
     }
 
     TError EnterNamespaces(bool &differentPidNs) {
-        if (Spec.net_fd() >= 0 && setns(Files[Spec.net_fd()].Fd, CLONE_NEWNET))
+        // Join an inherited network while still privileged in its owning userns.
+        if (Spec.has_net_fd() && setns(Files[Spec.net_fd()].Fd, CLONE_NEWNET))
             return TError::System("Cannot enter network namespace");
         if (Spec.has_pid_fd()) {
             TPidFd parent;
             parent.PidFd.Swap(Files[Spec.pid_fd()]);
-            auto error = EnterParent(parent, Spec.net_fd() < 0, differentPidNs);
+            auto error = EnterParent(parent, differentPidNs);
             if (error)
                 return error;
         }
         return OK;
     }
 
-    TError MakeDevices() {
-        for (const auto &spec: Spec.devices()) {
-            TDevice device;
-            device.PathInside = spec.path();
-            device.Node = spec.node();
-            device.Uid = spec.uid();
-            device.Gid = spec.gid();
-            device.Mode = spec.mode();
-            device.Wildcard = spec.wildcard();
-            device.MayMknod = spec.may_mknod();
+    TError LockMounts() {
+        auto error = SendCode(TaskMsg::LockMounts);
+        if (error)
+            return error;
+        TMountFd root;
+        error = Sock.RecvFd(root.SetFd, MSG_CMSG_CLOEXEC);
+        if (error)
+            return error;
+        error = root.Move(TFile(), "/");
+        if (error)
+            return error;
+        error = root.PivotRoot();
+        if (error)
+            return error;
 
-            auto error = device.Makedev("/");
+        return root.SetPropagation(MS_SHARED, true);
+    }
+
+    TError DropPrivateFileMounts() {
+        std::vector<TPath> paths;
+        if (Spec.has_resolv_conf())
+            paths.emplace_back("/etc/resolv.conf");
+        if (Spec.has_etc_hosts())
+            paths.emplace_back("/etc/hosts");
+        if (Spec.has_hostname())
+            paths.emplace_back("/etc/hostname");
+        bool mounted = false;
+        for (const auto &path: paths)
+            mounted |= path.IsMountPoint();
+        if (!mounted)
+            return OK;
+
+        if (unshare(CLONE_NEWNS))
+            return TError::System("Copy mounts before creating user namespace");
+        auto error = SetMountAttr(TFile(), "/", {0, 0, MS_SLAVE}, true);
+        if (error)
+            return error;
+
+        for (const auto &path: paths) {
+            error = path.UmountAll();
             if (error)
                 return error;
         }
@@ -257,35 +299,50 @@ struct TTaskRun {
 
     TError ConfigureFilesystem() {
         if (Spec.new_mount_ns()) {
-            auto error = Mnt.Setup();
+            auto error = SendCode(TaskMsg::MakeMounts);
             if (error)
                 return error;
-        }
-        if (!Mnt.Root.IsRoot()) {
-            auto error = MakeDevices();
+            error = Sock.RecvFd(Mnt.DevMount.SetFd, MSG_CMSG_CLOEXEC);
             if (error)
                 return error;
-        }
-        for (const auto &sysctl: Spec.sysctl()) {
-            auto error = SetSysctlAt(Mnt.ProcSysFd, sysctl.key(), sysctl.value());
+
+            if (Spec.mount().inside_userns()) {
+                error = Sock.RecvFd(Mnt.ProcMount.SetFd, MSG_CMSG_CLOEXEC);
+                if (error)
+                    return error;
+
+                error = Sock.RecvFd(Mnt.SysMount.SetFd, MSG_CMSG_CLOEXEC);
+                if (error)
+                    return error;
+            }
+
+            error = Mnt.Setup();
             if (error)
                 return error;
+            if (Spec.mount().inside_userns()) {
+                error = LockMounts();
+                if (error)
+                    return error;
+            }
         }
+
         if (Spec.has_resolv_conf()) {
             auto error = TPath("/etc/resolv.conf").WritePrivate(Spec.resolv_conf());
             if (error)
                 return error;
         }
-        if (!Spec.etc_hosts().empty()) {
+        if (Spec.has_etc_hosts()) {
             auto error = TPath("/etc/hosts").WritePrivate(Spec.etc_hosts());
             if (error)
                 return error;
         }
-        if (!Spec.hostname().empty()) {
+        if (Spec.has_hostname()) {
             auto error = TPath("/etc/hostname").WritePrivate(Spec.hostname() + "\n");
             if (error)
                 return error;
-            return SetHostName(Spec.hostname());
+            error = SetHostName(Spec.hostname());
+            if (error)
+                return error;
         }
         return OK;
     }
@@ -302,12 +359,19 @@ struct TTaskRun {
     }
 
     TError ApplyCredentials() {
-        auto error = TPath("/proc/self/loginuid").WriteAll(std::to_string(Spec.login_uid()));
-        if (error && error.Errno != ENOENT)
-            L_WRN("Cannot set loginuid: {}", error);
-        error = Cred.Apply();
+        if (Spec.mount().inside_userns()) {
+            if (Cred.GetUid() == Spec.mount().root_uid())
+                Cred.SetUid(RootUser);
+            if (Cred.GetGid() == Spec.mount().root_gid())
+                Cred.SetGid(RootGroup);
+            std::replace(Cred.Groups.begin(), Cred.Groups.end(), gid_t(Spec.mount().root_gid()), RootGroup);
+        }
+
+        auto error = Cred.Apply();
         if (error)
             return error;
+        if (Spec.mount().inside_userns() && Cred.IsRootUser() && Cred.IsRootGroup())
+            return OK;
 
         error = TCapabilities(Spec.cap_ambient()).ApplyAmbient();
         if (error)
@@ -428,22 +492,44 @@ struct TTaskRun {
         auto child = std::to_string(pid);
         const char *argv[] = {"portoinit", "--container", Spec.name().c_str(), "--wait", child.c_str(), nullptr};
         auto error = TCapabilities(Spec.init_cap_bound()).ApplyLimit();
-        if (!error) {
-            TFile::CloseAllExcept({PortoInit.Fd, LogFile.Fd, Sock.Fd});
-            fexecve(PortoInit.Fd, const_cast<char *const *>(argv), Env.Envp());
-            error = TError::System("fexec portoinit");
+        if (error) {
+            kill(pid, SIGKILL);
+            Abort(error);
         }
+
+        TFile::CloseAllExcept({PortoInit.Fd, LogFile.Fd, Sock.Fd});
+        fexecve(PortoInit.Fd, const_cast<char *const *>(argv), Env.Envp());
+        error = TError::System("fexec portoinit");
         kill(pid, SIGKILL);
         Abort(error);
     }
 
     [[noreturn]] void StartChild() {
         AbortOnError(ReportPid(TaskMsg::WaitPid));
-        AbortOnError(Ulimit.Apply());
+
+        if (Spec.userns()) {
+            AbortOnError(SendCode(TaskMsg::SetupUserMapping));
+            AbortOnError(Sock.RecvZero());
+        }
+
+        if (!Spec.has_net_fd()) {
+            TFile net;
+            AbortOnError(net.OpenRead("/proc/thread-self/ns/net"));
+            AbortOnError(SendCode(TaskMsg::SetupNetwork));
+            AbortOnError(Sock.SendFd(net.Fd));
+            AbortOnError(Sock.RecvZero());
+        }
+
+        if (Spec.mount().inside_userns()) {
+            AbortOnError(TCred(0, 0).Apply());
+        }
+        AbortOnError(SendCode(TaskMsg::ConfigureChild));
+        AbortOnError(Sock.RecvZero());
         if (setsid() < 0)
             Abort(TError::System("setsid()"));
         umask(0);
         AbortOnError(ConfigureFilesystem());
+
         AbortOnError(SetCwd());
 
         if (Spec.quadro_fork()) {
@@ -498,6 +584,10 @@ struct TTaskRun {
         }
         if (Spec.isolate())
             args.flags |= CLONE_NEWIPC | CLONE_NEWPID;
+        if (Spec.userns())
+            args.flags |= CLONE_NEWUSER;
+        if (!Spec.has_net_fd())
+            args.flags |= CLONE_NEWNET;
         if (Mnt.MountCgroupFs)
             args.flags |= CLONE_NEWCGROUP;
         if (Spec.new_mount_ns())
@@ -531,20 +621,29 @@ struct TTaskRun {
         AbortOnError(OpenStreams());
         AbortOnError(ApplyScheduling());
 
+        // Set the host audit identity before namespace entry; children inherit it.
+        auto error = TPath("/proc/self/loginuid").WriteAll(std::to_string(Spec.login_uid()));
+        if (error && error.Errno != ENOENT)
+            L_WRN("Cannot set loginuid: {}", error);
+
         bool differentPidNs = false;
         AbortOnError(EnterNamespaces(differentPidNs));
         Files.clear();
+        if (Spec.userns())
+            AbortOnError(DropPrivateFileMounts());
         DoClone(Spec.isolate() && differentPidNs);
     }
 
     int Start() {
         if (fcntl(TaskSocketFd, F_SETFD, FD_CLOEXEC) < 0)
             return EXIT_FAILURE;
+
         TFile::CloseAllExcept({TaskSocketFd});
         // Reserve standard descriptors before receiving or opening any files.
         if (open("/dev/null", O_RDWR) != STDIN_FILENO || dup2(STDIN_FILENO, STDOUT_FILENO) < 0 ||
             dup2(STDIN_FILENO, STDERR_FILENO) < 0)
             return EXIT_FAILURE;
+
         MapStatistics();
         auto error = ReceiveTask(Sock, Spec, Files);
         if (error)

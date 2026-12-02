@@ -90,24 +90,27 @@ class TContainer: public std::enable_shared_from_this<TContainer>, public TNonCo
     TError ApplyUlimits();
     TError ApplySchedPolicy();
     TError ApplyIoPolicy() const;
+    bool OwnsDev(const TFile &dev) const;
     TError ApplyDeviceConf();
     TError ApplyDynamicProperties(bool onRestore = false);
 
     TError PrepareOomMonitor();
     void ShutdownOom();
     TError PrepareCgroups(bool onRestore = false);
+    TError DelegateCgroups() const;
     TError PrepareTask(TTaskEnv &TaskEnv);
-    TError PrepareTaskSpec(TTaskEnv &env);
+    TError DumpTaskSpec(TTaskEnv &env);
+    TError ValidateUserNamespace() const;
+    TError StartRuntime();
+    TError StartTask(TNetEnv &network, TPidFd &pidFd, TNamespaceFd &netFd);
     TError PrepareStreams(TTaskEnv &env);
     void UpdateTaskSession();
-    TError OpenTaskNamespaces(TNamespaceFd &pidFd) const;
-    void DumpTaskCredentials(runtime::TTaskSpec &spec);
-    void DumpTaskCommand(runtime::TTaskSpec &spec);
-    void DumpTaskDevices(runtime::TTaskSpec &spec);
+    TError OpenTaskNamespaces(TPidFd &pidFd) const;
     TError DumpTaskSysctl(runtime::TTaskSpec &spec);
     TError DumpTaskScheduling(runtime::TTaskSpec &spec);
     void DumpMount(runtime::TMountSpec &spec) const;
     TError PrepareBindMount(TBindMount bind, runtime::TMountSpec &spec);
+    bool NeedsMountNamespace() const;
     TError PrepareMounts(runtime::TTaskSpec &spec);
 
     TError PrepareResources();
@@ -188,6 +191,20 @@ public:
     bool OsMode = false;   /* Start as init process */
     bool HostMode = false; /* Preserve host capabilites */
     bool JobMode = false;  /* Process group */
+    bool UserNs = false;
+    bool Fuse = false;
+
+    const TContainer *UserNsContainer() const {
+        for (auto ct = this; ct; ct = ct->Parent.get())
+            if (ct->UserNs)
+                return ct;
+        return nullptr;
+    }
+
+    bool InsideUserNs() const {
+        return UserNsContainer() != nullptr;
+    }
+
     ECgroupFs CgroupFs = ECgroupFs::None;
     TSeccompProfile Seccomp;
     std::string SeccompName;
@@ -220,6 +237,7 @@ public:
     std::string ResolvConf;
     std::string EtcHosts;
     TDevices Devices;
+    TDevices FuseDevices;
     // We rely on restore to populate this,
     // so we dont need to dump it to KV.
     std::set<TPath> DevicesPath;
@@ -475,7 +493,6 @@ public:
 
     TError GetCpuAffinity(TBitMap &affinity) const;
 
-    TError StartTask();
     TError StartParents();
     TError PrepareStart(bool respawn);
     TError Start();
@@ -499,6 +516,7 @@ public:
     }
     TError SetControllers(uint64_t controllers);
     TError SetDeviceConf(const TDevices &devices, bool merge);
+    TError EnableFuse(bool value, bool restore = false);
     TError EnableControllers(uint64_t controllers);
     TError HasProperty(const std::string &property) const;
     TError GetProperty(const std::string &property, std::string &value) const;

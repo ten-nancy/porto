@@ -96,6 +96,7 @@ static void DefaultConfig() {
     daemon->set_merge_memory_blkio_controllers(false);
     daemon->set_client_idle_timeout(60);
     daemon->set_debug_hung_tasks_count(10);
+    daemon->set_enable_fuse(true);
 
     daemon->set_graceful_shutdown_timeout_ms(300 * 1000);  // 5 minutes
 
@@ -144,8 +145,6 @@ static void DefaultConfig() {
     container->set_detect_systemd(true);
 
     container->set_enable_numa_migration(true);
-
-    container->set_enable_rw_net_cgroups(false);
 
     container->set_enable_sched_idle(false);
     container->set_enable_start_parents(true);

@@ -15,6 +15,9 @@ set_target_properties(portotest PROPERTIES LINK_FLAGS "-pthread")
 
 add_executable(mem_touch mem_touch.c)
 
+add_executable(fuse-helper fuse-helper.cpp)
+target_link_libraries(fuse-helper pthread)
+
 add_executable(hijack hijack.cpp)
 target_link_libraries(hijack porto pthread fmt rpc_proto ${PROTOBUF_STATIC_LIBRARY})
 
@@ -29,7 +32,7 @@ endmacro()
 # interface tests
 
 add_executable(portorun-test portorun.cpp)
-target_link_libraries(portorun-test task_proto rpc_proto ${PROTOBUF_STATIC_LIBRARY} pthread)
+target_link_libraries(portorun-test portocore)
 add_dependencies(portorun-test portod portoinit)
 add_test(NAME portorun COMMAND sudo $<TARGET_FILE:portorun-test>
          WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -37,6 +40,9 @@ set_tests_properties(portorun PROPERTIES SKIP_RETURN_CODE 77)
 ADD_PYTHON_TEST(api)
 ADD_PYTHON_TEST(wait)
 ADD_PYTHON_TEST(spec)
+ADD_PYTHON_TEST(userns)
+ADD_PYTHON_TEST(enable-fuse)
+ADD_PYTHON_TEST(fuse-network)
 
 if(EXISTS /usr/bin/go AND EXISTS /usr/share/gocode/src/github.com/golang/protobuf)
 add_test(NAME go_api
@@ -100,6 +106,8 @@ ADD_PYTHON_TEST(isolation)
 ADD_PYTHON_TEST(security)
 ADD_PYTHON_TEST(hijack)
 ADD_PYTHON_TEST(net)
+ADD_PYTHON_TEST(net-autoconf-wait)
+ADD_PYTHON_TEST(net-namespace)
 ADD_PYTHON_TEST(net-sched)
 ADD_PYTHON_TEST(net-limit-soft)
 ADD_PYTHON_TEST(tc-classes)
@@ -117,6 +125,7 @@ ADD_PYTHON_TEST(net-ipoib)
 # ADD_PYTHON_TEST(net-autoconf)
 
 ADD_PYTHON_TEST(volume-restore)
+ADD_PYTHON_TEST(volume-idmap)
 ADD_PYTHON_TEST(htb-restore)
 ADD_PYTHON_TEST(retriability)
 ADD_PYTHON_TEST(async-cleanup)

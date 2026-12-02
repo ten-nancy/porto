@@ -674,6 +674,7 @@ message TVolumeSpec {
     optional string storage = 12;           // default: temp
     optional string image = 52;
     repeated string layers = 13;
+    optional string idmap = 53;             // container, chown root files to its userns cred (overlay only)
     optional bool read_only = 14;
     optional string filesystem_type = 15;
 

@@ -1,44 +1,47 @@
-#include <iostream>
-#include <iomanip>
+#include <algorithm>
+#include <climits>
 #include <csignal>
 #include <cstdio>
-#include <climits>
-#include <algorithm>
+#include <iomanip>
+#include <iostream>
 #include <random>
 
-#include "version.hpp"
-#include "libporto.hpp"
+#include "client.hpp"
 #include "config.hpp"
+#include "device.hpp"
+#include "libporto.hpp"
+#include "util/cred.hpp"
+#include "util/hgram.hpp"
+#include "util/idmap.hpp"
+#include "util/log.hpp"
+#include "util/md5.hpp"
 #include "util/netlink.hpp"
+#include "util/nlohmann-safe/json.hpp"
+#include "util/proc.hpp"
 #include "util/string.hpp"
 #include "util/unix.hpp"
-#include "util/cred.hpp"
-#include "util/idmap.hpp"
-#include "util/md5.hpp"
-#include "util/proc.hpp"
-#include "util/hgram.hpp"
-#include "util/nlohmann-safe/json.hpp"
+#include "version.hpp"
 #define SELF_TEST
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl.h>
+#include <google/protobuf/text_format.h>
+
 #include "docker.hpp"
 #include "http.hpp"
-#include "test.hpp"
 #include "rpc.hpp"
-
-#include <google/protobuf/text_format.h>
-#include <google/protobuf/io/zero_copy_stream_impl.h>
-#include <google/protobuf/io/coded_stream.h>
+#include "test.hpp"
 
 const std::string TMPDIR = "/tmp/porto/selftest";
 
 extern "C" {
-#include <unistd.h>
-#include <sys/types.h>
-#include <sys/stat.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <linux/capability.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/un.h>
-#include <fcntl.h>
+#include <unistd.h>
 }
 
 const std::string oomMemoryLimit = "32M";
@@ -46,10 +49,10 @@ const std::string oomCommand = "sort -S 1G /dev/urandom";
 std::string portoctl;
 std::string portoinit;
 
-using std::string;
-using std::vector;
 using std::map;
 using std::pair;
+using std::string;
+using std::vector;
 
 namespace test {
 
@@ -57,8 +60,8 @@ static int expectedRespawns;
 static int expectedErrors;
 static int expectedWarns;
 
-static vector<string> subsystems = { "freezer", "memory", "cpu", "cpuacct", "devices", "net_cls", "cgroup2" };
-static vector<string> namespaces = { "pid", "mnt", "ipc", "net", /*"user", */"uts" };
+static vector<string> subsystems = {"freezer", "memory", "cpu", "cpuacct", "devices", "net_cls", "cgroup2"};
+static vector<string> namespaces = {"pid", "mnt", "ipc", "net", /*"user", */ "uts"};
 
 static int LeakConainersNr = 500;
 
@@ -85,9 +88,9 @@ static void RemakeDir(Porto::Connection &api, const TPath &path) {
 static void ExpectCorrectCgroups(const string &pid, const string &name, const string &name2) {
     auto cgmap = GetCgroups(pid);
 
-    for (auto &subsys : subsystems) {
+    for (auto &subsys: subsystems) {
         if (subsys == "cgroup2")
-            Expect(cgmap[subsys] ==  "/porto/" + name + "/leaf" || cgmap[subsys] ==  "/porto/" + name);
+            Expect(cgmap[subsys] == "/porto/" + name + "/leaf" || cgmap[subsys] == "/porto/" + name);
         else if (subsys == "freezer")
             ExpectEq(cgmap[subsys], "/porto/" + name);
         else if (subsys == "cpuacct" && cgmap["cpuacct"] != cgmap["cpu"])
@@ -204,7 +207,8 @@ static void ShouldHaveValidProperties(Porto::Connection &api, const string &name
     ExpectApiSuccess(api.GetProperty(name, "devices", v));
     ExpectEq(v, "");
     ExpectApiSuccess(api.GetProperty(name, "capabilities", v));
-    ExpectEq(v, "CHOWN;DAC_OVERRIDE;FOWNER;FSETID;KILL;SETGID;SETUID;SETPCAP;NET_BIND_SERVICE;NET_ADMIN;NET_RAW;IPC_LOCK;SYS_CHROOT;SYS_PTRACE;MKNOD;AUDIT_WRITE;SETFCAP");
+    ExpectEq(v, "CHOWN;DAC_OVERRIDE;FOWNER;FSETID;KILL;SETGID;SETUID;SETPCAP;NET_BIND_SERVICE;NET_ADMIN;NET_RAW;IPC_"
+                "LOCK;SYS_CHROOT;SYS_PTRACE;MKNOD;AUDIT_WRITE;SETFCAP");
     if (KernelSupports(KernelFeature::RECHARGE_ON_PGFAULT)) {
         ExpectApiSuccess(api.GetProperty(name, "recharge_on_pgfault", v));
         ExpectEq(v, "false");
@@ -270,8 +274,7 @@ static void ShouldHaveValidRunningData(Porto::Connection &api, const string &nam
     ExpectEq(v, string("0"));
     ExpectApiSuccess(api.GetData(name, "parent", v));
     ExpectEq(v, string("/"));
-    if (KernelSupports(KernelFeature::FSIO) ||
-            KernelSupports(KernelFeature::CFQ)) {
+    if (KernelSupports(KernelFeature::FSIO) || KernelSupports(KernelFeature::CFQ)) {
         ExpectApiSuccess(api.GetData(name, "io_read", v));
         ExpectApiSuccess(api.GetData(name, "io_write", v));
         ExpectApiSuccess(api.GetData(name, "io_ops", v));
@@ -312,8 +315,7 @@ static void ShouldHaveValidData(Porto::Connection &api, const string &name) {
     ExpectApiSuccess(api.GetData(name, "respawn_count", v));
     ExpectApiSuccess(api.GetData(name, "parent", v));
     ExpectEq(v, string("/"));
-    if (KernelSupports(KernelFeature::FSIO) ||
-            KernelSupports(KernelFeature::CFQ)) {
+    if (KernelSupports(KernelFeature::FSIO) || KernelSupports(KernelFeature::CFQ)) {
         ExpectApiFailure(api.GetData(name, "io_read", v), EError::InvalidState);
         ExpectApiFailure(api.GetData(name, "io_write", v), EError::InvalidState);
         ExpectApiFailure(api.GetData(name, "io_ops", v), EError::InvalidState);
@@ -726,9 +728,9 @@ static void TestMeta(Porto::Connection &api) {
     std::string state;
     ShouldHaveOnlyRoot(api);
 
-    std::vector<std::string> isolateVals = { "true", "false" };
+    std::vector<std::string> isolateVals = {"true", "false"};
 
-    for (auto isolate : isolateVals) {
+    for (auto isolate: isolateVals) {
         Say() << "Test meta state machine with isolate = " << isolate << std::endl;
 
         ExpectApiSuccess(api.Create("a"));
@@ -917,7 +919,7 @@ static void TestNsCgTc(Porto::Connection &api) {
     ExpectNeq(GetNamespace("self", "mnt"), GetNamespace(pid, "mnt"));
     ExpectNeq(GetNamespace("self", "ipc"), GetNamespace(pid, "ipc"));
     ExpectEq(GetNamespace("self", "net"), GetNamespace(pid, "net"));
-    //ExpectEq(GetNamespace("self", "user"), GetNamespace(pid, "user"));
+    // ExpectEq(GetNamespace("self", "user"), GetNamespace(pid, "user"));
     ExpectNeq(GetNamespace("self", "uts"), GetNamespace(pid, "uts"));
 
     Say() << "Check that task cgroups are correct" << std::endl;
@@ -974,7 +976,6 @@ static void TestIsolateProperty(Porto::Connection &api) {
     ExpectApiSuccess(api.GetData(name, "stdout", ret));
     ExpectNeq(std::count(ret.begin(), ret.end(), '\n'), 2);
     ExpectApiSuccess(api.Stop(name));
-
 
     ExpectApiSuccess(api.SetProperty(name, "isolate", "true"));
     ExpectApiSuccess(api.SetProperty(name, "command", "bash -c 'echo $BASHPID'"));
@@ -1252,9 +1253,7 @@ static void TestEnvTrim(Porto::Connection &api) {
 
 static std::string EnvSep(1, '\0');
 
-static void ExpectEnv(Porto::Connection &api,
-                      const std::string &name,
-                      const std::string &env,
+static void ExpectEnv(Porto::Connection &api, const std::string &name, const std::string &env,
                       const std::string expected) {
     string pid;
 
@@ -1277,41 +1276,25 @@ static void TestEnvProperty(Porto::Connection &api) {
 
     Say() << "Check default environment" << std::endl;
 
-    static const std::string empty_env =
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" + EnvSep +
-        "HOME=/place/porto/a" + EnvSep +
-        "USER=porto-alice" + EnvSep +
-        "container=lxc" + EnvSep +
-        "PORTO_NAME=a" + EnvSep +
-        "PORTO_HOST=" + GetHostName() + EnvSep +
-        "PORTO_USER=porto-alice" + EnvSep;
+    static const std::string empty_env = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" + EnvSep +
+                                         "HOME=/place/porto/a" + EnvSep + "USER=porto-alice" + EnvSep +
+                                         "container=lxc" + EnvSep + "PORTO_NAME=a" + EnvSep +
+                                         "PORTO_HOST=" + GetHostName() + EnvSep + "PORTO_USER=porto-alice" + EnvSep;
     ExpectEnv(api, name, "", empty_env);
 
     Say() << "Check user-defined environment" << std::endl;
-    static const std::string ab_env =
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" + EnvSep +
-        "HOME=/place/porto/a" + EnvSep +
-        "USER=porto-alice" + EnvSep +
-        "container=lxc" + EnvSep +
-        "PORTO_NAME=a" + EnvSep +
-        "PORTO_HOST=" + GetHostName() + EnvSep +
-        "PORTO_USER=porto-alice" + EnvSep +
-        "a=b" + EnvSep +
-        "c=d" + EnvSep;
+    static const std::string ab_env = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" + EnvSep +
+                                      "HOME=/place/porto/a" + EnvSep + "USER=porto-alice" + EnvSep + "container=lxc" +
+                                      EnvSep + "PORTO_NAME=a" + EnvSep + "PORTO_HOST=" + GetHostName() + EnvSep +
+                                      "PORTO_USER=porto-alice" + EnvSep + "a=b" + EnvSep + "c=d" + EnvSep;
 
     ExpectEnv(api, name, "a=b;c=d;", ab_env);
     ExpectEnv(api, name, "a=b;;c=d;", ab_env);
 
-    static const std::string asb_env =
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" + EnvSep +
-        "HOME=/place/porto/a" + EnvSep +
-        "USER=porto-alice" + EnvSep +
-        "container=lxc" + EnvSep +
-        "PORTO_NAME=a" + EnvSep +
-        "PORTO_HOST=" + GetHostName() + EnvSep +
-        "PORTO_USER=porto-alice" + EnvSep +
-        "a=e;b" + EnvSep +
-        "c=d" + EnvSep;
+    static const std::string asb_env = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" + EnvSep +
+                                       "HOME=/place/porto/a" + EnvSep + "USER=porto-alice" + EnvSep + "container=lxc" +
+                                       EnvSep + "PORTO_NAME=a" + EnvSep + "PORTO_HOST=" + GetHostName() + EnvSep +
+                                       "PORTO_USER=porto-alice" + EnvSep + "a=e;b" + EnvSep + "c=d" + EnvSep;
     ExpectEnv(api, name, "a=e\\;b;c=d;", asb_env);
 
     ExpectApiSuccess(api.SetProperty(name, "command", "sleep $N"));
@@ -1475,7 +1458,7 @@ static void TestStdPathProperty(Porto::Connection &api) {
     std::string cwd, stdinName, stdoutName, stderrName;
     TPath stdinPath, stdoutPath, stderrPath;
 
-    AsRoot(api); // FIXME
+    AsRoot(api);  // FIXME
     ExpectApiSuccess(api.Create(name));
 
     Say() << "Check default stdin/stdout/stderr" << std::endl;
@@ -1563,7 +1546,7 @@ struct TMountInfo {
 static map<string, TMountInfo> ParseMountinfo(std::vector<std::string> lines) {
     map<string, TMountInfo> m;
 
-    for (auto &line : lines) {
+    for (auto &line: lines) {
         auto tok = SplitString(line, ' ');
         ExpectOp(tok.size(), >, 5);
 
@@ -1660,7 +1643,7 @@ static void TestRootRdOnlyProperty(Porto::Connection &api) {
         expected.insert("/dev/hugepages");
 
     ExpectEq(m.size(), expected.size());
-    for (auto pair : m)
+    for (auto pair: m)
         Expect(expected.find(pair.first) != expected.end());
 
     ExpectApiSuccess(api.Stop(name));
@@ -1737,16 +1720,15 @@ static void TestRootProperty(Porto::Connection &api) {
     ExpectApiSuccess(api.SetProperty(name, "command", "/ls -1 /dev"));
     v = StartWaitAndGetData(api, name, "stdout");
 
-    vector<string> devs = { "null", "zero", "full", "urandom",
-                            "random", "console", "tty", "stdin", "stdout",
-                            "stderr", "ptmx", "pts", "shm", "fd" };
+    vector<string> devs = {"null",  "zero",   "full",   "urandom", "random", "console", "tty",
+                           "stdin", "stdout", "stderr", "ptmx",    "pts",    "shm",     "fd"};
     auto tokens = SplitString(v, '\n');
 
     if (std::find(tokens.begin(), tokens.end(), "hugepages") != tokens.end())
         devs.push_back("hugepages");
 
     ExpectEq(devs.size(), tokens.size());
-    for (auto &dev : devs)
+    for (auto &dev: devs)
         Expect(std::find(tokens.begin(), tokens.end(), dev) != tokens.end());
 
     ExpectApiSuccess(api.Stop(name));
@@ -1792,12 +1774,8 @@ static void TestRootProperty(Porto::Connection &api) {
     ExpectApiSuccess(api.Destroy(name));
 }
 
-static bool TestPathsHelper(Porto::Connection &api,
-                            const std::string &cmd,
-                            const std::string &root,
-                            const std::string &cwd,
-                            const std::string &bind,
-                            const std::string &cout_path,
+static bool TestPathsHelper(Porto::Connection &api, const std::string &cmd, const std::string &root,
+                            const std::string &cwd, const std::string &bind, const std::string &cout_path,
                             const std::string &cerr_path) {
     static const std::string name = "paths_test_container";
     std::string container;
@@ -1862,8 +1840,7 @@ static void TestPaths(Porto::Connection &api) {
     TestPathsHelper(api, "/myroot/bin/test2 -v", "", "", "", "", "");
     TestPathsHelper(api, "/bin/test2 -v", "/myroot", "", "", "", "");
     TestPathsHelper(api, "test2 -v", "/myroot", "/bin", "", "", "");
-    TestPathsHelper(api, "sbin/test2 -v", "/myroot", "/bin", "/myroot/bin sbin ro",
-                    "", "");
+    TestPathsHelper(api, "sbin/test2 -v", "/myroot", "/bin", "/myroot/bin sbin ro", "", "");
     TestPathsHelper(api, "/myroot/sbin/test2 -v", "", "", "/myroot/bin /myroot/sbin ro", "", "");
     AsRoot(api);
     TestPathsHelper(api, "/myroot/bin/test2 -v", "", "", "", "my.stdout", "my.stderr");
@@ -1889,7 +1866,6 @@ static void TestHostnameProperty(Porto::Connection &api) {
     TPath path(TMPDIR + "/" + name);
 
     ExpectApiSuccess(api.Create(name));
-
 
     Say() << "Check non-isolated hostname" << std::endl;
     ExpectApiSuccess(api.SetProperty(name, "command", "/bin/sleep 1000"));
@@ -1996,7 +1972,7 @@ static void TestCapabilitiesProperty(Porto::Connection &api) {
     TError error = TPath("/proc/sys/kernel/cap_last_cap").ReadInt(lastCap);
     ExpectOk(error);
 
-    //uint64_t allCap = (1ULL << (lastCap + 1)) - 1;
+    // uint64_t allCap = (1ULL << (lastCap + 1)) - 1;
 
     uint64_t defaultCap = 0x00000000a80c25fb;
     uint64_t rootCap = 0x00000000a9ec77fb;
@@ -2052,8 +2028,7 @@ static void TestCapabilitiesProperty(Porto::Connection &api) {
     ExpectApiSuccess(api.Destroy(name));
 }
 
-static void CheckConnectivity(Porto::Connection &api, const std::string &name,
-                              bool enabled, bool disabled) {
+static void CheckConnectivity(Porto::Connection &api, const std::string &name, bool enabled, bool disabled) {
     string v;
 
     if (disabled) {
@@ -2276,20 +2251,20 @@ static void TestStateMachine(Porto::Connection &api) {
 
 static void TestPath(Porto::Connection &) {
     vector<pair<string, string>> normalize = {
-        { "",   "" },
-        { ".",  "." },
-        { "..", ".." },
-        { "a",  "a" },
-        { "/a",   "/a" },
-        { "/a/b/c",   "/a/b/c" },
-        { "////a//",   "/a" },
-        { "/././.",   "/" },
-        { "/a/..",   "/" },
-        { "a/..",   "." },
-        { "../a/../..",   "../.." },
-        { "/a/../..",   "/" },
-        { "/abc/cde/../..",   "/" },
-        { "/abc/../cde/.././../abc",   "/abc" },
+        {"", ""},
+        {".", "."},
+        {"..", ".."},
+        {"a", "a"},
+        {"/a", "/a"},
+        {"/a/b/c", "/a/b/c"},
+        {"////a//", "/a"},
+        {"/././.", "/"},
+        {"/a/..", "/"},
+        {"a/..", "."},
+        {"../a/../..", "../.."},
+        {"/a/../..", "/"},
+        {"/abc/cde/../..", "/"},
+        {"/abc/../cde/.././../abc", "/abc"},
 
         /* Stolen from golang src/path/filepath/path_test.go */
 
@@ -2343,63 +2318,59 @@ static void TestPath(Porto::Connection &) {
     };
 
     vector<vector<string>> inner = {
-        { "/", "/", ".", "/" },
-        { "/", "a", "", "" },
-        { "a", "/", "", "" },
-        { "/", "", "", "" },
-        { "", "/", "", "" },
-        { "/", "/abc", "abc", "/abc" },
-        { "/", "/abc/def", "abc/def", "/abc/def" },
-        { "/abc", "/abc", ".", "/" },
-        { "/abc", "/abc/def", "def", "/def" },
-        { "/abc", "/abcdef", "", "" },
-        { "/abcdef", "/abc", "", "" },
-        { "/abc/def", "/abc", "", "" },
-        { "abc", "abc", ".", "/" },
-        { "abc", "abc/def", "def", "/def" },
-        { "abc", "abcdef", "", "" },
+        {"/", "/", ".", "/"},
+        {"/", "a", "", ""},
+        {"a", "/", "", ""},
+        {"/", "", "", ""},
+        {"", "/", "", ""},
+        {"/", "/abc", "abc", "/abc"},
+        {"/", "/abc/def", "abc/def", "/abc/def"},
+        {"/abc", "/abc", ".", "/"},
+        {"/abc", "/abc/def", "def", "/def"},
+        {"/abc", "/abcdef", "", ""},
+        {"/abcdef", "/abc", "", ""},
+        {"/abc/def", "/abc", "", ""},
+        {"abc", "abc", ".", "/"},
+        {"abc", "abc/def", "def", "/def"},
+        {"abc", "abcdef", "", ""},
     };
 
     /* path, dirname, basename */
     std::vector<std::vector<std::string>> split = {
-        { "/usr/lib", "/usr", "lib" },
-        { "/usr/", "/", "usr" },
-        { "usr", ".", "usr" },
-        { "/", "/", "/" },
-        { ".", ".", "." },
-        { "..", ".", ".." },
+        {"/usr/lib", "/usr", "lib"},
+        {"/usr/", "/", "usr"},
+        {"usr", ".", "usr"},
+        {"/", "/", "/"},
+        {".", ".", "."},
+        {"..", ".", ".."},
 
-        { "//usr//lib", "/usr", "lib" },
-        { "//usr//", "/", "usr" },
-        { "usr//", ".", "usr" },
-        { "//", "/", "/" },
-        { "///", "/", "/" },
-        { ".//", ".", "." },
-        { "..//", ".", ".." },
+        {"//usr//lib", "/usr", "lib"},
+        {"//usr//", "/", "usr"},
+        {"usr//", ".", "usr"},
+        {"//", "/", "/"},
+        {"///", "/", "/"},
+        {".//", ".", "."},
+        {"..//", ".", ".."},
 
-        { "", "", "" },
-        { "/.", "/", "/" },
-        { "/..", "/", "/" },
-        { "/a/..", "/", "/" },
-        { "/../a", "/", "a" },
-        { "/../a/../b/c", "/b", "c" },
-        { "a/..", ".", "." },
-        { "../a", "..", "a" },
-        { "../..", "..", ".."},
-        { "../../..", "../..", ".."},
+        {"", "", ""},
+        {"/.", "/", "/"},
+        {"/..", "/", "/"},
+        {"/a/..", "/", "/"},
+        {"/../a", "/", "a"},
+        {"/../a/../b/c", "/b", "c"},
+        {"a/..", ".", "."},
+        {"../a", "..", "a"},
+        {"../..", "..", ".."},
+        {"../../..", "../..", ".."},
     };
 
     /* base, path, relative */
     std::vector<std::vector<std::string>> relative = {
-        { "/a", "/a/b", "b" },
-        { "/a", "/a", "." },
-        { "/a/b", "/a", ".." },
-        { "/a/b", "/a/b/c", "c" },
-        { "/a/b", "/a/b/c/d", "c/d" },
-        { "/a/b", "/c", "../../c" },
-        { "/a/b", "/c/d", "../../c/d" },
-        { "/a/b/c", "/a/c/d", "../../c/d" },
-        { "/a/b/c", "/a", "../.." },
+        {"/a", "/a/b", "b"},           {"/a", "/a", "."},
+        {"/a/b", "/a", ".."},          {"/a/b", "/a/b/c", "c"},
+        {"/a/b", "/a/b/c/d", "c/d"},   {"/a/b", "/c", "../../c"},
+        {"/a/b", "/c/d", "../../c/d"}, {"/a/b/c", "/a/c/d", "../../c/d"},
+        {"/a/b/c", "/a", "../.."},
     };
 
     for (auto n: normalize)
@@ -2421,22 +2392,91 @@ static void TestPath(Porto::Connection &) {
         ExpectEq(TPath(n[1]).RelativePath(n[0]).ToString(), n[2]);
 
     std::vector<std::pair<std::string, std::vector<std::string>>> components = {
-        { "", {}},
-        { ".", { "." }},
-        { "..", { ".." }},
-        { "/", { "/" }},
-        { "a", { "a" }},
-        { "/a", { "/", "a" }},
-        { "a/", { "a" }},
-        { "a/b", { "a", "b" }},
-        { "a//b", { "a", "b" }},
-        { "a///b", { "a", "b" }},
-        { "/a/b", { "/", "a", "b" }},
-        { "/a/../c", { "/", "a", "..", "c" }},
+        {"", {}},
+        {".", {"."}},
+        {"..", {".."}},
+        {"/", {"/"}},
+        {"a", {"a"}},
+        {"/a", {"/", "a"}},
+        {"a/", {"a"}},
+        {"a/b", {"a", "b"}},
+        {"a//b", {"a", "b"}},
+        {"a///b", {"a", "b"}},
+        {"/a/b", {"/", "a", "b"}},
+        {"/a/../c", {"/", "a", "..", "c"}},
     };
 
     for (auto n: components)
         Expect(TPath(n.first).Components() == n.second);
+}
+
+void TestDeviceOwners(Porto::Connection &) {
+    TStatistics statistics{};
+    auto savedStatistics = Statistics;
+    Statistics = &statistics;
+    TClient client("device-owners-test");
+    client.ClientContainer = std::make_shared<TContainer>(nullptr, 0, "/");
+    client.ClientContainer->UserNs = true;
+    client.ClientContainer->TaskCred = TCred(1000, 3000);
+    TDevices devices;
+    ExpectOk(devices.Parse("/dev/null rw /dev/test-null 0600 0 5", client));
+    ExpectEq(devices.Devices[0].Uid, 1000u);
+    ExpectEq(devices.Devices[0].Gid, 5u);
+    rpc::TContainerDevice spec;
+    devices.Devices[0].Dump(spec, client);
+    ExpectEq(spec.user(), string("root"));
+    ExpectEq(spec.group(), GroupName(5));
+    TDevice restored;
+    ExpectOk(restored.Load(spec, client));
+    ExpectEq(restored.Uid, 1000u);
+    ExpectEq(restored.Gid, 5u);
+    TDevices saved;
+    ExpectOk(saved.Parse(devices.Format(SystemClient), SystemClient));
+    ExpectEq(saved.Devices[0].Uid, 1000u);
+    ExpectEq(saved.Devices[0].Gid, 5u);
+    ExpectEq(devices.Parse("/dev/null rw /dev/test-null 0600 1000", client).Error, EError::InvalidValue);
+    spec.clear_path();
+    spec.clear_mode();
+    spec.set_user("5");
+    spec.set_group("0");
+    ExpectOk(restored.Load(spec, client));
+    ExpectEq(restored.Uid, 5u);
+    ExpectEq(restored.Gid, 3000u);
+    spec.set_group("3000");
+    ExpectEq(restored.Load(spec, client).Error, EError::InvalidValue);
+    restored.Uid = 0;
+    restored.Dump(spec, client);
+    ExpectEq(spec.user(), string("4294967295"));
+    ExpectEq(restored.Load(spec, client).Error, EError::InvalidValue);
+    client.ClientContainer.reset();
+    Statistics = savedStatistics;
+}
+
+void TestDeviceOwnerPermissions(Porto::Connection &) {
+    TStatistics statistics{};
+    auto savedStatistics = Statistics;
+    Statistics = &statistics;
+    struct stat source;
+    ExpectOk(TPath("/dev/null").StatFollow(source));
+    TClient client("device-owner-permissions-test");
+    client.ClientContainer = std::make_shared<TContainer>(nullptr, 0, "/");
+    client.ClientContainer->UserNs = true;
+    client.ClientContainer->TaskCred = TCred(source.st_uid + 1, source.st_gid + 1);
+    client.Cred = client.ClientContainer->TaskCred;
+    TDevices devices;
+    ExpectEq(devices.Parse("/dev/null rw /dev/test-null 0666 0 0", client).Error, EError::Permission);
+    if ((source.st_mode & 0777) != 0777)
+        ExpectEq(devices.Parse("/dev/null rw /dev/test-null 0777", client).Error, EError::Permission);
+    ExpectEq(devices.Parse("/dev/porto-missing-device rw? /tmp/null", client).Error, EError::InvalidValue);
+    ExpectOk(devices.Parse("/dev/null rw", client));
+    ExpectEq(devices.Devices[0].Uid, source.st_uid);
+    ExpectEq(devices.Devices[0].Gid, source.st_gid);
+    TDevices inherited;
+    inherited.Merge(devices);
+    ExpectEq(inherited.Devices[0].Uid, source.st_uid);
+    ExpectEq(inherited.Devices[0].Gid, source.st_gid);
+    client.ClientContainer.reset();
+    Statistics = savedStatistics;
 }
 
 static void TestIdmap(Porto::Connection &) {
@@ -2467,19 +2507,19 @@ static void TestFormat(Porto::Connection &) {
 
     ExpectEq(StringFormat("%s %d", "a", 1), "a 1");
     ExpectEq(StringFormatSize(1), "1B");
-    ExpectEq(StringFormatSize(1<<20), "1M");
+    ExpectEq(StringFormatSize(1 << 20), "1M");
     ExpectOk(StringToSize("1", v));
     ExpectEq(v, 1);
     ExpectOk(StringToSize("1kb", v));
-    ExpectEq(v, 1<<10);
+    ExpectEq(v, 1 << 10);
     ExpectOk(StringToSize("1M", v));
-    ExpectEq(v, 1<<20);
+    ExpectEq(v, 1 << 20);
     ExpectOk(StringToSize("1 Gb", v));
-    ExpectEq(v, 1ull<<30);
+    ExpectEq(v, 1ull << 30);
     ExpectOk(StringToSize("1TiB", v));
-    ExpectEq(v, 1ull<<40);
+    ExpectEq(v, 1ull << 40);
     ExpectOk(StringToSize("\t1\tPB\t", v));
-    ExpectEq(v, 1ull<<50);
+    ExpectEq(v, 1ull << 50);
     ExpectOk(StringToSize("1000000000000000001", v));
     ExpectEq(v, 1000000000000000001ull);
     Expect(!!StringToSize("", v));
@@ -2559,13 +2599,13 @@ static void TestFormat(Porto::Connection &) {
     auto nproc = GetNumCores();
     if (nproc >= 4 && nproc % 4 == 0) {
         ExpectOk(StringToCpuPower("25", power));
-        ExpectEq(power, nproc/4 * CPU_POWER_PER_SEC);
+        ExpectEq(power, nproc / 4 * CPU_POWER_PER_SEC);
 
         ExpectOk(StringToCpuPower("50", power));
-        ExpectEq(power, nproc/2 * CPU_POWER_PER_SEC);
+        ExpectEq(power, nproc / 2 * CPU_POWER_PER_SEC);
 
         ExpectOk(StringToCpuPower("75", power));
-        ExpectEq(power, 3 * nproc/4 * CPU_POWER_PER_SEC);
+        ExpectEq(power, 3 * nproc / 4 * CPU_POWER_PER_SEC);
 
         ExpectOk(StringToCpuPower("100", power));
         ExpectEq(power, nproc * CPU_POWER_PER_SEC);
@@ -2771,7 +2811,7 @@ static void TestRoot(Porto::Connection &api) {
     }
 #endif
     Say() << "Check root properties & data" << std::endl;
-    for (auto p : properties)
+    for (auto p: properties)
         ExpectApiSuccess(api.GetProperty(root, p, v));
 
     ExpectApiSuccess(api.GetData(root, "state", v));
@@ -2829,7 +2869,8 @@ static void TestData(Porto::Connection &api) {
     WaitContainer(api, noop);
 
     ExpectApiSuccess(api.Create(wget));
-    ExpectApiSuccess(api.SetProperty(wget, "command", "bash -c 'dd if=/dev/urandom bs=4k count=1 of=index.html oflag=direct'"));
+    ExpectApiSuccess(
+        api.SetProperty(wget, "command", "bash -c 'dd if=/dev/urandom bs=4k count=1 of=index.html oflag=direct'"));
     ExpectApiSuccess(api.Start(wget));
     WaitContainer(api, wget, 60);
 
@@ -2845,8 +2886,7 @@ static void TestData(Porto::Connection &api) {
     ExpectNeq(v, "0");
     ExpectNeq(v, "-1");
 
-    if (KernelSupports(KernelFeature::FSIO) ||
-            KernelSupports(KernelFeature::CFQ)) {
+    if (KernelSupports(KernelFeature::FSIO) || KernelSupports(KernelFeature::CFQ)) {
         TestDataMap(api, root, "io_write", 0);
         TestDataMap(api, root, "io_read", 0);
         TestDataMap(api, root, "io_ops", 0);
@@ -2860,8 +2900,7 @@ static void TestData(Porto::Connection &api) {
     ExpectNeq(v, "0");
     ExpectNeq(v, "-1");
 
-    if (KernelSupports(KernelFeature::FSIO) ||
-            KernelSupports(KernelFeature::CFQ)) {
+    if (KernelSupports(KernelFeature::FSIO) || KernelSupports(KernelFeature::CFQ)) {
         TestDataMap(api, wget, "io_write", 0);
         TestDataMap(api, wget, "io_ops", 0);
     }
@@ -2875,10 +2914,9 @@ static void TestData(Porto::Connection &api) {
 
     uint64_t val;
     ExpectOk(StringToUint64(v, val));
-    ExpectOp(val, <, 1280 * 1024 );
+    ExpectOp(val, <, 1280 * 1024);
 
-    if (KernelSupports(KernelFeature::FSIO) ||
-            KernelSupports(KernelFeature::CFQ)) {
+    if (KernelSupports(KernelFeature::FSIO) || KernelSupports(KernelFeature::CFQ)) {
         TestDataMap(api, noop, "io_write", 1);
         TestDataMap(api, noop, "io_read", 1);
         TestDataMap(api, noop, "io_ops", 1);
@@ -2930,8 +2968,7 @@ static void TestLimits(Porto::Connection &api) {
     ExpectEq(current, "1");
 
     current = GetCgKnob("memory", name, "memory.limit_in_bytes");
-    Expect(current == std::to_string(LLONG_MAX) ||
-           current == std::to_string(ULLONG_MAX) ||
+    Expect(current == std::to_string(LLONG_MAX) || current == std::to_string(ULLONG_MAX) ||
            current == std::to_string(LLONG_MAX - 4095));
 
     if (KernelSupports(KernelFeature::LOW_LIMIT)) {
@@ -2980,8 +3017,7 @@ static void TestLimits(Porto::Connection &api) {
         ExpectApiSuccess(api.SetProperty(name, "cpu_limit", "1.5c"));
     }
 
-    if (KernelSupports(KernelFeature::CFS_GROUPSCHED) ||
-            KernelSupports(KernelFeature::CFS_RESERVE)) {
+    if (KernelSupports(KernelFeature::CFS_GROUPSCHED) || KernelSupports(KernelFeature::CFS_RESERVE)) {
         ExpectApiFailure(api.SetProperty(name, "cpu_guarantee", "test"), EError::InvalidValue);
         ExpectApiFailure(api.SetProperty(name, "cpu_guarantee", "-1"), EError::InvalidValue);
         ExpectApiSuccess(api.SetProperty(name, "cpu_guarantee", "0"));
@@ -3012,7 +3048,7 @@ static void TestLimits(Porto::Connection &api) {
         ExpectApiSuccess(api.SetProperty(name, "cpu_limit", "20"));
         ExpectApiSuccess(api.Start(name));
         ExpectOk(StringToUint64(GetCgKnob("cpu", name, "cpu.cfs_quota_us"), quota));
-        Say() << "quota=" << quota << " half="<< half << " min=" << minQuota << std::endl;
+        Say() << "quota=" << quota << " half=" << half << " min=" << minQuota << std::endl;
 
         Expect(quota < half);
         Expect(quota > minQuota);
@@ -3021,7 +3057,7 @@ static void TestLimits(Porto::Connection &api) {
         ExpectApiSuccess(api.SetProperty(name, "cpu_limit", "80"));
         ExpectApiSuccess(api.Start(name));
         ExpectOk(StringToUint64(GetCgKnob("cpu", name, "cpu.cfs_quota_us"), quota));
-        Say() << "quota=" << quota << " half="<< half << " min=" << minQuota << std::endl;
+        Say() << "quota=" << quota << " half=" << half << " min=" << minQuota << std::endl;
         Expect(quota > half);
         Expect(quota > minQuota);
         ExpectApiSuccess(api.Stop(name));
@@ -3036,7 +3072,6 @@ static void TestLimits(Porto::Connection &api) {
     }
 
     if (KernelSupports(KernelFeature::CFS_RESERVE)) {
-
     } else if (KernelSupports(KernelFeature::CFS_GROUPSCHED)) {
         Say() << "Check cpu_guarantee" << std::endl;
         uint64_t shares;
@@ -3102,8 +3137,7 @@ static void TestLimits(Porto::Connection &api) {
 
     Say() << "Make sure we have a cap for stdout_limit property" << std::endl;
 
-    ExpectApiFailure(api.SetProperty(name, "stdout_limit",
-                     std::to_string(config().container().stdout_limit_max() + 1)),
+    ExpectApiFailure(api.SetProperty(name, "stdout_limit", std::to_string(config().container().stdout_limit_max() + 1)),
                      EError::Permission);
 
     Say() << "Make sure we have a cap for private property" << std::endl;
@@ -3158,15 +3192,15 @@ static void TestUlimitProperty(Porto::Connection &api) {
     Say() << "Check rlimits" << std::endl;
 
     map<string, pair<string, string>> rlim = {
-        { "nproc", { "20480", "30720" } },
-        { "nofile", { "819200", "1024000" } },
+        {"nproc", {"20480", "30720"}},
+        {"nofile", {"819200", "1024000"}},
         /* RLIMIT_DATA breaks asan build for kernels >= 4.6 */
         //{ "data", { "8388608000", "10485760000" } },
-        { "memlock", { "41943040000", "41943040000" } },
+        {"memlock", {"41943040000", "41943040000"}},
     };
 
     string ulimit;
-    for (auto &lim : rlim)
+    for (auto &lim: rlim)
         ulimit += lim.first + ": " + lim.second.first + " " + lim.second.second + "; ";
 
     ExpectApiSuccess(api.SetProperty(name, "ulimit", ulimit));
@@ -3178,7 +3212,7 @@ static void TestUlimitProperty(Porto::Connection &api) {
 
     AsRoot(api);
 
-    for (auto &lim : rlim) {
+    for (auto &lim: rlim) {
         ExpectEq(GetRlimit(pid, lim.first, true), lim.second.first);
         ExpectEq(GetRlimit(pid, lim.first, false), lim.second.second);
     }
@@ -3233,10 +3267,10 @@ static void TestAlias(Porto::Connection &api) {
 
     ExpectApiSuccess(api.GetProperty(name, "memory.limit_in_bytes", alias));
     ExpectApiSuccess(api.GetProperty(name, "memory_limit", real));
-    ExpectEq(alias, real+"\n");
+    ExpectEq(alias, real + "\n");
     ExpectApiSuccess(api.GetProperty(name, "memory.low_limit_in_bytes", alias));
     ExpectApiSuccess(api.GetProperty(name, "memory_guarantee", real));
-    ExpectEq(alias, real+"\n");
+    ExpectEq(alias, real + "\n");
     ExpectApiSuccess(api.GetProperty(name, "memory.recharge_on_pgfault", alias));
     ExpectApiSuccess(api.GetProperty(name, "recharge_on_pgfault", real));
     ExpectEq(alias, "1\n");
@@ -3321,7 +3355,8 @@ static void TestLimitsHierarchy(Porto::Connection &api) {
 
     ExpectApiSuccess(api.SetProperty(system, "memory_guarantee", std::to_string(total)));
     ExpectApiFailure(api.Start(system), EError::ResourceNotAvailable);
-    ExpectApiSuccess(api.SetProperty(system, "memory_guarantee", std::to_string(total - config().daemon().memory_guarantee_reserve())));
+    ExpectApiSuccess(api.SetProperty(system, "memory_guarantee",
+                                     std::to_string(total - config().daemon().memory_guarantee_reserve())));
     ExpectApiSuccess(api.Start(system));
     ExpectApiSuccess(api.Stop(system));
 
@@ -3406,7 +3441,7 @@ static void TestLimitsHierarchy(Porto::Connection &api) {
 
     ExpectNeq(GetCwd(parentPid), GetCwd(childPid));
 
-    for (auto &ns : namespaces)
+    for (auto &ns: namespaces)
         ExpectEq(GetNamespace(parentPid, ns), GetNamespace(childPid, ns));
 
     ExpectApiSuccess(api.Destroy(child));
@@ -3590,7 +3625,7 @@ static void TestPermissions(Porto::Connection &api) {
 static void WaitRespawn(Porto::Connection &api, const std::string &name, int expected, int maxTries = 10) {
     std::string respawnCount;
     int successRespawns = 0;
-    for(int i = 0; i < maxTries; i++) {
+    for (int i = 0; i < maxTries; i++) {
         sleep(config().container().respawn_delay_ms() / 1000);
         ExpectApiSuccess(api.GetData(name, "respawn_count", respawnCount));
         if (respawnCount == std::to_string(expected))
@@ -3649,7 +3684,7 @@ static void ReadPropsAndData(Porto::Connection &api, const std::string &name) {
     ExpectApiSuccess(api.ListProperties(plist));
     std::string v;
 
-    for (auto p : plist)
+    for (auto p: plist)
         (void)api.GetProperty(name, p.Name, v);
 }
 
@@ -3883,7 +3918,7 @@ static void TestContainerSpec(Porto::Connection &api) {
         ExpectEq(containers[0].status().stdout(), "1234567890");
         ExpectApiSuccess(api.Stop(c));
 
-        //check response for unknown container
+        // check response for unknown container
         ExpectEq(containers[1].spec().name(), "unknown");
         ExpectEq(containers[1].error().error(), EError::ContainerDoesNotExist);
         ExpectEq(containers[1].error().msg(), "container unknown not found");
@@ -3936,10 +3971,10 @@ static void TestContainerSpec(Porto::Connection &api) {
     ExpectApiSuccess(api.Destroy(d));
 
     Say() << "Create container with volumes with links with unknown container" << std::endl;
-    auto volumeLinked =  rpc::TVolumeSpec();
+    auto volumeLinked = rpc::TVolumeSpec();
     volumeLinked.add_links()->set_container(spec.name());
     volumeLinked.set_owner_container(spec.name());
-    auto volumeLinked2 =  rpc::TVolumeSpec();
+    auto volumeLinked2 = rpc::TVolumeSpec();
     volumeLinked2.add_links()->set_container("abcde");
 
     ExpectApiFailure(api.CreateFromSpec(spec, {volumeLinked, volumeLinked2}, true), EError::ContainerDoesNotExist);
@@ -3951,7 +3986,7 @@ static void TestContainerSpec(Porto::Connection &api) {
     ExpectEq(ctSpec.spec().command(), "sleep 15");
     ExpectEq(ctSpec.status().volumes_linked().link().size(), 2);
 
-    for (auto volume_linked : ctSpec.status().volumes_linked().link()) {
+    for (auto volume_linked: ctSpec.status().volumes_linked().link()) {
         rpc::TGetVolumeRequest listVolumesRequest;
         listVolumesRequest.add_path(volume_linked.volume());
         std::vector<rpc::TVolumeSpec> volumes;
@@ -4101,7 +4136,7 @@ static void TestVolumeImpl(Porto::Connection &api) {
     std::map<std::string, std::string> prop_loop = {{"backend", "loop"}, {"space_limit", "100m"}};
     std::map<std::string, std::string> prop_limited = {{"space_limit", "100m"}, {"inode_limit", "1000"}};
     std::map<std::string, std::string> prop_unlimit = {};
-    //uint64_t usage, limit, avail, guarantee;
+    // uint64_t usage, limit, avail, guarantee;
 
     volumes.clear();
     ExpectApiSuccess(api.ListVolumes(volumes));
@@ -4124,7 +4159,6 @@ static void TestVolumeImpl(Porto::Connection &api) {
     Expect(m.find(b) != m.end());
 
     if (false) {
-
         // TODO:
         // - test quota when ready
         // - make sure overlayfs upper/lower/work dirs are correct
@@ -4155,9 +4189,8 @@ static void TestVolumeImpl(Porto::Connection &api) {
     ExpectEq(TPath(b).Exists(), false);
 }
 
-bool WriteDelimitedTo(
-                      const google::protobuf::MessageLite& message,
-                      google::protobuf::io::ZeroCopyOutputStream* rawOutput) {
+bool WriteDelimitedTo(const google::protobuf::MessageLite &message,
+                      google::protobuf::io::ZeroCopyOutputStream *rawOutput) {
     // We create a new coded stream for each message.  Don't worry, this is fast.
     google::protobuf::io::CodedOutputStream output(rawOutput);
 
@@ -4167,7 +4200,7 @@ bool WriteDelimitedTo(
     if (output.HadError())
         return false;
 
-    uint8_t* buffer = output.GetDirectBufferForNBytesAndAdvance(size);
+    uint8_t *buffer = output.GetDirectBufferForNBytesAndAdvance(size);
     if (buffer != NULL) {
         // Optimization:  The message fits in one buffer, so use the faster
         // direct-to-array serialization path.
@@ -4182,7 +4215,7 @@ bool WriteDelimitedTo(
     return true;
 }
 
-TError ConnectToRpcServer(const std::string& path, int &fd)
+TError ConnectToRpcServer(const std::string &path, int &fd)
 {
     struct sockaddr_un peer_addr;
     socklen_t peer_addr_size;
@@ -4197,7 +4230,7 @@ TError ConnectToRpcServer(const std::string& path, int &fd)
     strncpy(peer_addr.sun_path, path.c_str(), sizeof(peer_addr.sun_path) - 1);
 
     peer_addr_size = sizeof(struct sockaddr_un);
-    if (connect(fd, (struct sockaddr *) &peer_addr, peer_addr_size) < 0) {
+    if (connect(fd, (struct sockaddr *)&peer_addr, peer_addr_size) < 0) {
         close(fd);
         fd = -1;
         return TError::System("connect(" + path + ")");
@@ -4279,7 +4312,7 @@ static void KillSlave(Porto::Connection &api, int sig, int times = 10) {
 static bool RespawnTicks(Porto::Connection &api, const std::string &name, int maxTries = 3) {
     std::string respawnCount, v;
     ExpectApiSuccess(api.GetData(name, "respawn_count", respawnCount));
-    for(int i = 0; i < maxTries; i++) {
+    for (int i = 0; i < maxTries; i++) {
         sleep(config().container().respawn_delay_ms() / 1000);
         ExpectApiSuccess(api.GetData(name, "respawn_count", v));
 
@@ -4341,7 +4374,7 @@ static void TestWait(Porto::Connection &api) {
     std::vector<std::string> containers;
     for (int i = 0; i < 100; i++)
         containers.push_back(c + std::to_string(i));
-    for (auto &name : containers) {
+    for (auto &name: containers) {
         ExpectApiSuccess(api.Create(name));
         ExpectApiSuccess(api.SetProperty(name, "command", "sleep 1000"));
         ExpectApiSuccess(api.Start(name));
@@ -4355,7 +4388,7 @@ static void TestWait(Porto::Connection &api) {
     ExpectApiSuccess(api.GetData(containers[50], "state", tmp));
     ExpectEq(tmp, "dead");
 
-    for (auto &name : containers)
+    for (auto &name: containers)
         ExpectApiSuccess(api.Destroy(name));
 
     Say() << "Check wait timeout" << std::endl;
@@ -4391,13 +4424,11 @@ static void TestAsyncWait(Porto::Connection &api) {
         ExpectEq(waiter.InvocationCount(), 0);
         std::string result;
 
-        waiter.Add("abc", "starting", [&result](Porto::AsyncWaitEvent &event) {
-                result += event.Name + "-" + event.State;
-                });
+        waiter.Add("abc", "starting",
+                   [&result](Porto::AsyncWaitEvent &event) { result += event.Name + "-" + event.State; });
 
-        waiter.Add("abcdef", "starting", [&result](Porto::AsyncWaitEvent &event) {
-                result += event.Name + "-" + event.State;
-                });
+        waiter.Add("abcdef", "starting",
+                   [&result](Porto::AsyncWaitEvent &event) { result += event.Name + "-" + event.State; });
 
         ExpectEq(0, waiter.Remove("abcdef"));
 
@@ -4439,9 +4470,8 @@ static void TestAsyncWait(Porto::Connection &api) {
 
         name = "abcd";
         for (auto i = 0; i < 3; ++i) {
-            waiter.Add("abcd", "destroyed", [&result](Porto::AsyncWaitEvent &event) {
-                    result += ";" + event.Name + "-" + event.State;
-                    });
+            waiter.Add("abcd", "destroyed",
+                       [&result](Porto::AsyncWaitEvent &event) { result += ";" + event.Name + "-" + event.State; });
 
             if (i == 2)
                 waiter.Remove("abcd");
@@ -4495,11 +4525,11 @@ static void TestRecovery(Porto::Connection &api) {
     string name = "a:b";
     std::vector<std::string> containers;
 
-    map<string,string> props = {
-        { "command", "sleep 1000" },
-        { "user", Alice.User() },
-        { "group", Bob.Group() },
-        { "env", "a=a;b=b" },
+    map<string, string> props = {
+        {"command", "sleep 1000"},
+        {"user", Alice.User()},
+        {"group", Bob.Group()},
+        {"env", "a=a;b=b"},
     };
 
     Say() << "Make sure we can restore stopped child when parent is dead" << std::endl;
@@ -4538,7 +4568,7 @@ static void TestRecovery(Porto::Connection &api) {
     AsRoot(api);
     ExpectApiSuccess(api.Create(name));
 
-    for (auto &pair : props)
+    for (auto &pair: props)
         ExpectApiSuccess(api.SetProperty(name, pair.first, pair.second));
     ExpectApiSuccess(api.Start(name));
     ExpectApiSuccess(api.SetProperty(name, "private", "ISS-AGENT"));
@@ -4557,7 +4587,7 @@ static void TestRecovery(Porto::Connection &api) {
     ExpectEq(TaskRunning(pid), true);
     ExpectEq(TaskZombie(pid), false);
 
-    for (auto &pair : props) {
+    for (auto &pair: props) {
         string v;
         ExpectApiSuccess(api.GetProperty(name, pair.first, v));
         ExpectEq(v, pair.second);
@@ -4664,11 +4694,11 @@ static void TestRecovery(Porto::Connection &api) {
     Expect(v == "S" || v == "R");
     ExpectApiSuccess(api.Pause(name));
     v = GetState(pid);
-    //ExpectEq(v, "D");
+    // ExpectEq(v, "D");
     KillSlave(api, SIGKILL);
     ExpectApiSuccess(api.GetData(name, "root_pid", pid));
     v = GetState(pid);
-    //ExpectEq(v, "D");
+    // ExpectEq(v, "D");
     ExpectApiSuccess(api.Resume(name));
     ShouldHaveValidRunningData(api, name);
     v = GetState(pid);
@@ -4833,7 +4863,7 @@ static void TestBadClient(Porto::Connection &api) {
     std::vector<std::string> clist;
     int sec = 120;
 
-    //FIXME lol
+    // FIXME lol
 #if 0
     Say() << "Check client that doesn't read responses" << std::endl;
 
@@ -4920,7 +4950,7 @@ static void TestStdoutLimit(Porto::Connection &api) {
 
     usleep((config().daemon().log_rotate_ms() + 1000) * 1000);
     ExpectOk(stdoutPath.StatFollow(st));
-    ExpectLessEq(st.st_size, 1<<20);
+    ExpectLessEq(st.st_size, 1 << 20);
 
     ExpectApiSuccess(api.Destroy(name));
 }
@@ -4939,7 +4969,7 @@ static void TestConvertPath(Porto::Connection &api) {
 
     ExpectApiSuccess(api.ConvertPath("/", "/", "", res));
     ExpectEq(res, "/");
-    ExpectApiSuccess(api.ConvertPath("/", "",  "/", res));
+    ExpectApiSuccess(api.ConvertPath("/", "", "/", res));
     ExpectEq(res, "/");
     ExpectApiSuccess(api.ConvertPath("/", "/", "/", res));
     ExpectEq(res, "/");
@@ -4970,55 +5000,69 @@ static void TestDockerImageParsing(Porto::Connection &) {
     auto test = [](const std::string &name, const std::vector<std::string> &target) {
         std::cerr << name << std::endl;
         TDockerImage image(name);
-        Expect(image.Registry   == target[0]);
+        Expect(image.Registry == target[0]);
         Expect(image.Repository == target[1]);
-        Expect(image.Name       == target[2]);
-        Expect(image.Tag        == target[3]);
-        Expect(image.Digest     == target[4]);
+        Expect(image.Name == target[2]);
+        Expect(image.Tag == target[3]);
+        Expect(image.Digest == target[4]);
     };
 
     // id
-    test("796f752061726520736f2063757465",                                                  { "mirror.gcr.io", "library", "", "latest", "796f752061726520736f2063757465" });
+    test("796f752061726520736f2063757465",
+         {"mirror.gcr.io", "library", "", "latest", "796f752061726520736f2063757465"});
 
     // nothing
-    test("ubuntu",                                                                          { "mirror.gcr.io", "library", "ubuntu", "latest", "" });
-    test("kndrvt/ubuntu",                                                                   { "mirror.gcr.io", "kndrvt", "ubuntu", "latest", "" });
-    test("kndrvt/kek/ubuntu",                                                               { "mirror.gcr.io", "kndrvt/kek", "ubuntu", "latest", "" });
+    test("ubuntu", {"mirror.gcr.io", "library", "ubuntu", "latest", ""});
+    test("kndrvt/ubuntu", {"mirror.gcr.io", "kndrvt", "ubuntu", "latest", ""});
+    test("kndrvt/kek/ubuntu", {"mirror.gcr.io", "kndrvt/kek", "ubuntu", "latest", ""});
 
-    test("registry.yandex.net/ubuntu",                                                      { "registry.yandex.net", "library", "ubuntu", "latest", "" });
-    test("registry.yandex.net/kndrvt/ubuntu",                                               { "registry.yandex.net", "kndrvt", "ubuntu", "latest", "" });
-    test("registry.yandex.net/kndrvt/kek/ubuntu",                                           { "registry.yandex.net", "kndrvt/kek", "ubuntu", "latest", "" });
+    test("registry.yandex.net/ubuntu", {"registry.yandex.net", "library", "ubuntu", "latest", ""});
+    test("registry.yandex.net/kndrvt/ubuntu", {"registry.yandex.net", "kndrvt", "ubuntu", "latest", ""});
+    test("registry.yandex.net/kndrvt/kek/ubuntu", {"registry.yandex.net", "kndrvt/kek", "ubuntu", "latest", ""});
 
     // tag
-    test("ubuntu:focal",                                                                   { "mirror.gcr.io", "library", "ubuntu", "focal", "" });
-    test("kndrvt/ubuntu:focal",                                                            { "mirror.gcr.io", "kndrvt", "ubuntu", "focal", "" });
-    test("kndrvt/kek/ubuntu:focal",                                                        { "mirror.gcr.io", "kndrvt/kek", "ubuntu", "focal", "" });
+    test("ubuntu:focal", {"mirror.gcr.io", "library", "ubuntu", "focal", ""});
+    test("kndrvt/ubuntu:focal", {"mirror.gcr.io", "kndrvt", "ubuntu", "focal", ""});
+    test("kndrvt/kek/ubuntu:focal", {"mirror.gcr.io", "kndrvt/kek", "ubuntu", "focal", ""});
 
-    test("registry.yandex.net/ubuntu:focal",                                               { "registry.yandex.net", "library", "ubuntu", "focal", "" });
-    test("registry.yandex.net/kndrvt/ubuntu:focal",                                        { "registry.yandex.net", "kndrvt", "ubuntu", "focal", "" });
-    test("registry.yandex.net/kndrvt/kek/ubuntu:focal",                                    { "registry.yandex.net", "kndrvt/kek", "ubuntu", "focal", "" });
+    test("registry.yandex.net/ubuntu:focal", {"registry.yandex.net", "library", "ubuntu", "focal", ""});
+    test("registry.yandex.net/kndrvt/ubuntu:focal", {"registry.yandex.net", "kndrvt", "ubuntu", "focal", ""});
+    test("registry.yandex.net/kndrvt/kek/ubuntu:focal", {"registry.yandex.net", "kndrvt/kek", "ubuntu", "focal", ""});
 
     // digest
-    test("ubuntu@796f752061726520736f2063757465",                                           { "mirror.gcr.io", "library", "ubuntu", "latest", "796f752061726520736f2063757465" });
-    test("kndrvt/ubuntu@796f752061726520736f2063757465",                                    { "mirror.gcr.io", "kndrvt", "ubuntu", "latest", "796f752061726520736f2063757465" });
-    test("kndrvt/kek/ubuntu@796f752061726520736f2063757465",                                { "mirror.gcr.io", "kndrvt/kek", "ubuntu", "latest", "796f752061726520736f2063757465" });
+    test("ubuntu@796f752061726520736f2063757465",
+         {"mirror.gcr.io", "library", "ubuntu", "latest", "796f752061726520736f2063757465"});
+    test("kndrvt/ubuntu@796f752061726520736f2063757465",
+         {"mirror.gcr.io", "kndrvt", "ubuntu", "latest", "796f752061726520736f2063757465"});
+    test("kndrvt/kek/ubuntu@796f752061726520736f2063757465",
+         {"mirror.gcr.io", "kndrvt/kek", "ubuntu", "latest", "796f752061726520736f2063757465"});
 
-    test("registry.yandex.net/ubuntu@796f752061726520736f2063757465",                       { "registry.yandex.net", "library", "ubuntu", "latest", "796f752061726520736f2063757465" });
-    test("registry.yandex.net/kndrvt/ubuntu@796f752061726520736f2063757465",                { "registry.yandex.net", "kndrvt", "ubuntu", "latest", "796f752061726520736f2063757465" });
-    test("registry.yandex.net/kndrvt/kek/ubuntu@796f752061726520736f2063757465",            { "registry.yandex.net", "kndrvt/kek", "ubuntu", "latest", "796f752061726520736f2063757465" });
+    test("registry.yandex.net/ubuntu@796f752061726520736f2063757465",
+         {"registry.yandex.net", "library", "ubuntu", "latest", "796f752061726520736f2063757465"});
+    test("registry.yandex.net/kndrvt/ubuntu@796f752061726520736f2063757465",
+         {"registry.yandex.net", "kndrvt", "ubuntu", "latest", "796f752061726520736f2063757465"});
+    test("registry.yandex.net/kndrvt/kek/ubuntu@796f752061726520736f2063757465",
+         {"registry.yandex.net", "kndrvt/kek", "ubuntu", "latest", "796f752061726520736f2063757465"});
 
     // tag and digest
-    test("ubuntu:focal@796f752061726520736f2063757465",                                    { "mirror.gcr.io", "library", "ubuntu", "focal", "796f752061726520736f2063757465" });
-    test("kndrvt/ubuntu:focal@796f752061726520736f2063757465",                             { "mirror.gcr.io", "kndrvt", "ubuntu", "focal", "796f752061726520736f2063757465" });
-    test("kndrvt/kek/ubuntu:focal@796f752061726520736f2063757465",                         { "mirror.gcr.io", "kndrvt/kek", "ubuntu", "focal", "796f752061726520736f2063757465" });
+    test("ubuntu:focal@796f752061726520736f2063757465",
+         {"mirror.gcr.io", "library", "ubuntu", "focal", "796f752061726520736f2063757465"});
+    test("kndrvt/ubuntu:focal@796f752061726520736f2063757465",
+         {"mirror.gcr.io", "kndrvt", "ubuntu", "focal", "796f752061726520736f2063757465"});
+    test("kndrvt/kek/ubuntu:focal@796f752061726520736f2063757465",
+         {"mirror.gcr.io", "kndrvt/kek", "ubuntu", "focal", "796f752061726520736f2063757465"});
 
-    test("registry.yandex.net/ubuntu:focal@796f752061726520736f2063757465",                { "registry.yandex.net", "library", "ubuntu", "focal", "796f752061726520736f2063757465" });
-    test("registry.yandex.net/kndrvt/ubuntu:focal@796f752061726520736f2063757465",         { "registry.yandex.net", "kndrvt", "ubuntu", "focal", "796f752061726520736f2063757465" });
-    test("registry.yandex.net/kndrvt/kek/ubuntu:focal@796f752061726520736f2063757465",     { "registry.yandex.net", "kndrvt/kek", "ubuntu", "focal", "796f752061726520736f2063757465" });
+    test("registry.yandex.net/ubuntu:focal@796f752061726520736f2063757465",
+         {"registry.yandex.net", "library", "ubuntu", "focal", "796f752061726520736f2063757465"});
+    test("registry.yandex.net/kndrvt/ubuntu:focal@796f752061726520736f2063757465",
+         {"registry.yandex.net", "kndrvt", "ubuntu", "focal", "796f752061726520736f2063757465"});
+    test("registry.yandex.net/kndrvt/kek/ubuntu:focal@796f752061726520736f2063757465",
+         {"registry.yandex.net", "kndrvt/kek", "ubuntu", "focal", "796f752061726520736f2063757465"});
 }
 
 static void TestDockerImageParseManifest(Porto::Connection &) {
-    auto test = [](const std::string &name, const std::string &manifest, const int layersNumber, const int schemaVersion, const std::vector<std::string> &target) {
+    auto test = [](const std::string &name, const std::string &manifest, const int layersNumber,
+                   const int schemaVersion, const std::vector<std::string> &target) {
         std::cerr << name << std::endl;
         TDockerImage image(name);
         image.SchemaVersion = schemaVersion;
@@ -5131,13 +5175,13 @@ static void TestUriParsing(Porto::Connection &) {
     auto test = [](const std::string &rawUri, const std::vector<std::string> &target) {
         std::cerr << "+ " << rawUri << std::endl;
         TUri uri(rawUri);
-        ExpectEq(uri.Scheme,                target[0]);
-        ExpectEq(uri.Host,                  target[1]);
-        ExpectEq(std::to_string(uri.Port),  target[2]);
-        ExpectEq(uri.Path,                  target[3]);
-        ExpectEq(uri.Credentials,           target[4]);
-        ExpectEq(uri.FormatOptions(),       target[5]);
-        ExpectEq(uri.Fragment,              target[6]);
+        ExpectEq(uri.Scheme, target[0]);
+        ExpectEq(uri.Host, target[1]);
+        ExpectEq(std::to_string(uri.Port), target[2]);
+        ExpectEq(uri.Path, target[3]);
+        ExpectEq(uri.Credentials, target[4]);
+        ExpectEq(uri.FormatOptions(), target[5]);
+        ExpectEq(uri.Fragment, target[6]);
     };
 
     auto ntest = [](const std::string &rawUri) {
@@ -5147,33 +5191,45 @@ static void TestUriParsing(Porto::Connection &) {
     };
 
     // path and after it
-    test("http://kndrvt:password@host.com:80/path/to/something?lol=kek&cheburek#frag",   { "http", "host.com", "80", "/path/to/something", "kndrvt:password", "lol=kek&cheburek", "frag" });
-    test("http://kndrvt:password@host.com:80/path/to/something?lol=kek&cheburek",        { "http", "host.com", "80", "/path/to/something", "kndrvt:password", "lol=kek&cheburek", "" });
-    test("http://kndrvt:password@host.com:80/path/to/something#frag",                    { "http", "host.com", "80", "/path/to/something", "kndrvt:password", "", "frag" });
+    test("http://kndrvt:password@host.com:80/path/to/something?lol=kek&cheburek#frag",
+         {"http", "host.com", "80", "/path/to/something", "kndrvt:password", "lol=kek&cheburek", "frag"});
+    test("http://kndrvt:password@host.com:80/path/to/something?lol=kek&cheburek",
+         {"http", "host.com", "80", "/path/to/something", "kndrvt:password", "lol=kek&cheburek", ""});
+    test("http://kndrvt:password@host.com:80/path/to/something#frag",
+         {"http", "host.com", "80", "/path/to/something", "kndrvt:password", "", "frag"});
 
     // authority
-    test("http://host.com:80/path/to/something?lol=kek&cheburek#frag",                   { "http", "host.com", "80", "/path/to/something", "", "lol=kek&cheburek", "frag" });
-    test("http://kndrvt:password@host.com/path/to/something?lol=kek&cheburek#frag",      { "http", "host.com", "-1", "/path/to/something", "kndrvt:password", "lol=kek&cheburek", "frag" });
-    test("http://host.com/path/to/something?lol=kek&cheburek#frag",                      { "http", "host.com", "-1", "/path/to/something", "", "lol=kek&cheburek", "frag" });
+    test("http://host.com:80/path/to/something?lol=kek&cheburek#frag",
+         {"http", "host.com", "80", "/path/to/something", "", "lol=kek&cheburek", "frag"});
+    test("http://kndrvt:password@host.com/path/to/something?lol=kek&cheburek#frag",
+         {"http", "host.com", "-1", "/path/to/something", "kndrvt:password", "lol=kek&cheburek", "frag"});
+    test("http://host.com/path/to/something?lol=kek&cheburek#frag",
+         {"http", "host.com", "-1", "/path/to/something", "", "lol=kek&cheburek", "frag"});
 
     // without path
-    test("http://kndrvt:password@host.com:80",                                           { "http", "host.com", "80", "", "kndrvt:password", "", "" });
-    test("http://host.com:80",                                                           { "http", "host.com", "80", "", "", "", "" });
-    test("http://kndrvt:password@host.com",                                              { "http", "host.com", "-1", "", "kndrvt:password", "", "" });
-    test("http://host.com",                                                              { "http", "host.com", "-1", "", "", "", "" });
+    test("http://kndrvt:password@host.com:80", {"http", "host.com", "80", "", "kndrvt:password", "", ""});
+    test("http://host.com:80", {"http", "host.com", "80", "", "", "", ""});
+    test("http://kndrvt:password@host.com", {"http", "host.com", "-1", "", "kndrvt:password", "", ""});
+    test("http://host.com", {"http", "host.com", "-1", "", "", "", ""});
 
-    test("http://kndrvt:password@host.com:80#frag",                                      { "http", "host.com", "80", "", "kndrvt:password", "", "frag" });
-    test("http://kndrvt:password@host.com:80?lol=kek&cheburek",                          { "http", "host.com", "80", "", "kndrvt:password", "lol=kek&cheburek", "" });
-    test("http://kndrvt:password@host.com:80?lol=kek&cheburek#frag",                     { "http", "host.com", "80", "", "kndrvt:password", "lol=kek&cheburek", "frag" });
+    test("http://kndrvt:password@host.com:80#frag", {"http", "host.com", "80", "", "kndrvt:password", "", "frag"});
+    test("http://kndrvt:password@host.com:80?lol=kek&cheburek",
+         {"http", "host.com", "80", "", "kndrvt:password", "lol=kek&cheburek", ""});
+    test("http://kndrvt:password@host.com:80?lol=kek&cheburek#frag",
+         {"http", "host.com", "80", "", "kndrvt:password", "lol=kek&cheburek", "frag"});
 
-    test("http://kndrvt:password@host.com&lol&kek=cheburek",                             { "http", "host.com&lol&kek=cheburek", "-1", "", "kndrvt:password", "", "" });
-    test("http://kndrvt:password@host.com&lol&kek=cheburek#frag",                        { "http", "host.com&lol&kek=cheburek", "-1", "", "kndrvt:password", "", "frag" });
-    test("http://kndrvt:password@host.com&lol&kek=cheburek?lol=kek&cheburek",            { "http", "host.com&lol&kek=cheburek", "-1", "", "kndrvt:password", "lol=kek&cheburek", "" });
+    test("http://kndrvt:password@host.com&lol&kek=cheburek",
+         {"http", "host.com&lol&kek=cheburek", "-1", "", "kndrvt:password", "", ""});
+    test("http://kndrvt:password@host.com&lol&kek=cheburek#frag",
+         {"http", "host.com&lol&kek=cheburek", "-1", "", "kndrvt:password", "", "frag"});
+    test("http://kndrvt:password@host.com&lol&kek=cheburek?lol=kek&cheburek",
+         {"http", "host.com&lol&kek=cheburek", "-1", "", "kndrvt:password", "lol=kek&cheburek", ""});
 
     // not http
-    test("file:/path/to/something",                                                      { "file", "", "-1", "/path/to/something", "", "", "" });
-    test("unix+tcp:/path/to/something?cheburek&lol=kek",                                 { "unix+tcp", "", "-1", "/path/to/something", "", "cheburek&lol=kek", "" });
-    test("unix:///path/to/something",                                                    { "unix", "", "-1", "/path/to/something", "", "", "" });
+    test("file:/path/to/something", {"file", "", "-1", "/path/to/something", "", "", ""});
+    test("unix+tcp:/path/to/something?cheburek&lol=kek",
+         {"unix+tcp", "", "-1", "/path/to/something", "", "cheburek&lol=kek", ""});
+    test("unix:///path/to/something", {"unix", "", "-1", "/path/to/something", "", "", ""});
 
     // invalid case
     ntest("http://kndrvt:password@host.com:80&lol&kek=cheburek");
@@ -5252,68 +5308,70 @@ static void TestJsonParsing(Porto::Connection &) {
 
 int SelfTest(std::vector<std::string> args) {
     pair<string, std::function<void(Porto::Connection &)>> tests[] = {
-        { "path", TestPath },
-        { "idmap", TestIdmap },
-        { "format", TestFormat },
-        { "md5sum", TestMd5 },
-        { "proc", TestProcUtils },
-        { "open_in_root", TestOpenInRoot },
-        { "histogramm", TestHistogramm },
-        { "async_wait", TestAsyncWait },
-        { "root", TestRoot },
-        { "data", TestData },
-        { "holder", TestHolder },
-        { "get", TestGet },
-        { "meta", TestMeta },
-        { "empty", TestEmpty },
-        { "state_machine", TestStateMachine },
-        { "wait", TestWait },
-        { "exit_status", TestExitStatus },
-        { "streams", TestStreams },
-        { "ns_cg_tc", TestNsCgTc },
-        { "isolate_property", TestIsolateProperty },
-        { "container_namespaces", TestContainerNamespaces },
-        { "env_trim", TestEnvTrim },
-        { "env_property", TestEnvProperty },
-        { "user_group_property", TestUserGroupProperty },
-        { "paths", TestPaths },
-        { "cwd_property", TestCwdProperty },
-        { "stdpath_property", TestStdPathProperty },
-        { "stdout_limit", TestStdoutLimit },
-        { "root_property", TestRootProperty },
-        { "root_readonly", TestRootRdOnlyProperty },
-        { "hostname_property", TestHostnameProperty },
-        { "capabilities_property", TestCapabilitiesProperty },
-        { "enable_porto_property", TestEnablePortoProperty },
-        { "limits", TestLimits },
-        { "ulimit_property", TestUlimitProperty },
-        { "alias", TestAlias },
-        { "dynamic", TestDynamic },
-        { "permissions", TestPermissions },
-        { "respawn_property", TestRespawnProperty },
-        { "hierarchy", TestLimitsHierarchy },
-        { "vholder", TestVolumeHolder },
-        { "volume_impl", TestVolumeImpl },
-        { "sigpipe", TestSigPipe },
-        { "stats", CheckErrorCounters },
-        { "daemon", TestDaemon },
-        { "convert", TestConvertPath },
-        { "leaks", TestLeaks },
-        { "spec", TestContainerSpec },
-        { "docker_images_parsing", TestDockerImageParsing },
-        { "docker_image_parse_manifest", TestDockerImageParseManifest },
-        { "uri_parsing", TestUriParsing },
-        { "json_parsing", TestJsonParsing},
+        {"path", TestPath},
+        {"idmap", TestIdmap},
+        {"device_owners", TestDeviceOwners},
+        {"device_owner_permissions", TestDeviceOwnerPermissions},
+        {"format", TestFormat},
+        {"md5sum", TestMd5},
+        {"proc", TestProcUtils},
+        {"open_in_root", TestOpenInRoot},
+        {"histogramm", TestHistogramm},
+        {"async_wait", TestAsyncWait},
+        {"root", TestRoot},
+        {"data", TestData},
+        {"holder", TestHolder},
+        {"get", TestGet},
+        {"meta", TestMeta},
+        {"empty", TestEmpty},
+        {"state_machine", TestStateMachine},
+        {"wait", TestWait},
+        {"exit_status", TestExitStatus},
+        {"streams", TestStreams},
+        {"ns_cg_tc", TestNsCgTc},
+        {"isolate_property", TestIsolateProperty},
+        {"container_namespaces", TestContainerNamespaces},
+        {"env_trim", TestEnvTrim},
+        {"env_property", TestEnvProperty},
+        {"user_group_property", TestUserGroupProperty},
+        {"paths", TestPaths},
+        {"cwd_property", TestCwdProperty},
+        {"stdpath_property", TestStdPathProperty},
+        {"stdout_limit", TestStdoutLimit},
+        {"root_property", TestRootProperty},
+        {"root_readonly", TestRootRdOnlyProperty},
+        {"hostname_property", TestHostnameProperty},
+        {"capabilities_property", TestCapabilitiesProperty},
+        {"enable_porto_property", TestEnablePortoProperty},
+        {"limits", TestLimits},
+        {"ulimit_property", TestUlimitProperty},
+        {"alias", TestAlias},
+        {"dynamic", TestDynamic},
+        {"permissions", TestPermissions},
+        {"respawn_property", TestRespawnProperty},
+        {"hierarchy", TestLimitsHierarchy},
+        {"vholder", TestVolumeHolder},
+        {"volume_impl", TestVolumeImpl},
+        {"sigpipe", TestSigPipe},
+        {"stats", CheckErrorCounters},
+        {"daemon", TestDaemon},
+        {"convert", TestConvertPath},
+        {"leaks", TestLeaks},
+        {"spec", TestContainerSpec},
+        {"docker_images_parsing", TestDockerImageParsing},
+        {"docker_image_parse_manifest", TestDockerImageParseManifest},
+        {"uri_parsing", TestUriParsing},
+        {"json_parsing", TestJsonParsing},
 
         // the following tests will restart porto several times
-        { "bad_client", TestBadClient },
-        { "recovery", TestRecovery },
-        { "wait_recovery", TestWaitRecovery },
-        { "volume_recovery", TestVolumeRecovery },
-        { "cgroups", TestCgroups },
-        { "version", TestVersion },
-        { "remove_dead", TestRemoveDead },
-        { "stats", CheckErrorCounters },
+        {"bad_client", TestBadClient},
+        {"recovery", TestRecovery},
+        {"wait_recovery", TestWaitRecovery},
+        {"volume_recovery", TestVolumeRecovery},
+        {"cgroups", TestCgroups},
+        {"version", TestVersion},
+        {"remove_dead", TestRemoveDead},
+        {"stats", CheckErrorCounters},
     };
 
     int ret = EXIT_SUCCESS;
@@ -5331,7 +5389,7 @@ int SelfTest(std::vector<std::string> args) {
 
     InitErrorCounters(api);
 
-    for (auto t : tests) {
+    for (auto t: tests) {
         if (except ^ (std::find(args.begin(), args.end(), t.first) == args.end()))
             continue;
 
@@ -5347,13 +5405,15 @@ int SelfTest(std::vector<std::string> args) {
 
     std::cerr << "SUCCESS: All tests successfully passed!" << std::endl;
     if (!CanTestLimits())
-        std::cerr << "WARNING: Due to missing kernel support, memory_guarantee/cpu_policy has not been tested!" << std::endl;
+        std::cerr << "WARNING: Due to missing kernel support, memory_guarantee/cpu_policy has not been tested!"
+                  << std::endl;
     if (!KernelSupports(KernelFeature::CFS_BANDWIDTH))
         std::cerr << "WARNING: CFS bandwidth is not enabled, skipping cpu_limit tests" << std::endl;
     if (!KernelSupports(KernelFeature::CFS_GROUPSCHED))
         std::cerr << "WARNING: CFS group scheduling is not enabled, skipping cpu_guarantee tests" << std::endl;
     if (!KernelSupports(KernelFeature::CFQ))
-        std::cerr << "WARNING: CFQ is not enabled for one of your block devices, skipping io_read and io_write tests" << std::endl;
+        std::cerr << "WARNING: CFQ is not enabled for one of your block devices, skipping io_read and io_write tests"
+                  << std::endl;
     if (!KernelSupports(KernelFeature::MAX_RSS))
         std::cerr << "WARNING: max_rss is not tested" << std::endl;
     if (!KernelSupports(KernelFeature::FSIO))
@@ -5364,4 +5424,4 @@ int SelfTest(std::vector<std::string> args) {
         std::cerr << "WARNING: can't restore hostname" << std::endl;
     return ret;
 }
-}
+}  // namespace test

@@ -6,7 +6,7 @@ import subprocess
 import time
 import tempfile
 
-from test_common import ConfigurePortod,Expect,ExpectException,ExpectLe
+from test_common import ConfigurePortod,CreateContainer,Expect,ExpectEq,ExpectException,ExpectLe
 
 def veth_link_count():
     return len(subprocess.check_output(["ip", "-o", "link", "show", "type", "veth"]).split())
@@ -57,6 +57,41 @@ Expect('PORTO_NET_LIMIT=default: 7255' in env)
 Expect('PORTO_NET_RX_LIMIT=default: 7255' in env)
 Expect('PORTO_L3_IFACE=L3-' in env)
 Expect('PORTO_NETNS_FD=/proc' in env)
+
+# A network must not be shared while its source container is still starting.
+with tempfile.TemporaryDirectory() as barrier:
+    with open(script_path, 'w') as script:
+        script.write("""#!/bin/bash
+[ "$PORTO_CONTAINER" = "test-ifup-script" ] || exit 0
+touch '{0}/ready'
+for retry in $(seq 1 200); do
+    test -e '{0}/release' && exit 0
+    sleep 0.05
+done
+exit 1
+""".format(barrier))
+    with CreateContainer(c, 'test-ifup-client') as peer:
+        peer.SetProperty('net', 'container ' + ct.name)
+        peer.SetProperty('command', 'readlink /proc/self/ns/net')
+        start = subprocess.Popen([portoctl_path, 'start', ct.name], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 10
+            while not os.path.exists(barrier + '/ready'):
+                Expect(start.poll() is None, 'source start exited before the ifup barrier')
+                Expect(time.monotonic() < deadline, 'source did not reach the ifup barrier')
+                time.sleep(0.01)
+            ExpectException(peer.Start, porto.exceptions.InvalidState)
+            ExpectEq(peer['state'], 'stopped')
+        finally:
+            open(barrier + '/release', 'w').close()
+            output = start.communicate(timeout=15)[0]
+        Expect(start.returncode == 0, output.decode())
+        peer.Start()
+        peer.WaitContainer(timeout=10)
+        ExpectEq(peer['exit_code'], '0')
+        ExpectEq(peer['stdout'].strip(), os.readlink('/proc/{}/ns/net'.format(ct['root_pid'])))
+    ct.Stop()
 
 open(script_path, 'w').write("""
 #!/bin/bash

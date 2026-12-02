@@ -613,6 +613,12 @@ TError TPidFd::OpenProcFd(TFile &procFd) const {
     return OK;
 }
 
+TError TPidFd::SetNs(int type) const {
+    if (setns(PidFd.Fd, type))
+        return TError::System("Cannot set namespace");
+    return OK;
+}
+
 TError TPidFd::Kill(int signo) const {
     if (syscall(__NR_pidfd_send_signal, PidFd.Fd, signo, nullptr, 0) < 0)
         return TError::System("pidfd_send_signal");

@@ -20,7 +20,7 @@
 class TContainer;
 class TNetwork;
 struct TNetDeviceConfig;
-struct TTaskEnv;
+struct TNetEnv;
 
 struct TNetStat {
     uint64_t TxBytes = 0lu;
@@ -134,6 +134,7 @@ class TNetwork: public TNonCopyable {
     static std::unordered_map<ino_t, std::shared_ptr<TNetwork>> NetworksIndex;
     static void Register(std::shared_ptr<TNetwork> &net, ino_t inode);
     static TError GetSockets(const std::vector<pid_t> &pids, std::unordered_set<ino_t> &sockets);
+    static void AttachContainer(TContainer &ct, const std::shared_ptr<TNetwork> &net, bool ownsNetwork);
     void Unregister();
 
     static inline std::shared_ptr<const std::list<std::shared_ptr<TNetwork>>> Networks() {
@@ -205,10 +206,8 @@ public:
 
     std::string NetName;
 
-    static TError New(TNamespaceFd &netns, std::shared_ptr<TNetwork> &net);
-    static TError Open(const TPath &path, TNamespaceFd &netns, std::shared_ptr<TNetwork> &net, bool host = false);
-    static TError OpenWithParentNs(const TPath &path, TNamespaceFd &netns, std::shared_ptr<TNetwork> &net,
-                                   TNamespaceFd &retns, bool host = false);
+    static TError New(std::shared_ptr<TNetwork> &net);
+    static TError Open(const TNamespaceFd &netns, std::shared_ptr<TNetwork> &net, bool host = false);
     void Destroy();
 
     std::unique_lock<std::mutex> LockNet() {
@@ -301,7 +300,7 @@ public:
     static bool NetworkSysctl(const std::string &key);
     static bool NamespaceSysctl(const std::string &key);
 
-    static TError StartNetwork(TContainer &ct, TTaskEnv &task);
+    static TError StartHostNetwork(TContainer &ct);
     static void StopNetwork(TContainer &ct);
     static TError RestoreNetwork(TContainer &ct);
 
@@ -352,13 +351,11 @@ struct TNetEnv {
     unsigned Id;
     std::string Name;
     TCred TaskCred;
-    int CallerPid;
 
     std::shared_ptr<TContainer> Parent;
     std::shared_ptr<TNetwork> ParentNet;
 
     std::shared_ptr<TNetwork> Net;
-    TNamespaceFd NetNs;
 
     bool NetInherit = false;
     bool NetIsolate = false;
@@ -386,20 +383,23 @@ struct TNetEnv {
     TError CheckIpLimit(bool requestNetNs);
 
     std::string GenerateHw(const std::string &name);
-    TError ConfigureL3(TNetDeviceConfig &dev);
-    TError SetupInterfaces();
-    TError ApplySysctl();
+    TError ConfigureL3(TNetDeviceConfig &dev, const TNamespaceFd &netFd);
+    TError SetupInterfaces(const TNamespaceFd &netFd);
+    TError ApplySysctl(const TNamespaceFd &netFd);
     TError AddRoute(const std::string &dsc, int index, struct nl_addr *via, int mtu, int advmss);
-    TError RunNetworkIfUpScript(TContainer &ct);
+    TError RunNetworkIfUpScript(TContainer &ct, const TNamespaceFd &netFd);
 
     TError CreateTap(TNetDeviceConfig &dev);
     TError DestroyTap(TNetDeviceConfig &dev);
 
-    TError Open(TContainer &ct);
-    TError OpenNetwork(TContainer &ct);
+    TError SelectNamespace(TContainer &ct, TNamespaceFd &netns);
+    TError CreateNetwork(TContainer &ct, const TNamespaceFd &netFd);
+    TError JoinNetwork(TContainer &ct, const TNamespaceFd &netFd);
 
 private:
-    TError InitNetwork();
+    TError OpenNetwork(const TNamespaceFd &netFd);
+    TError AttachNetwork(TContainer &ct, const TNamespaceFd &netFd);
+    TError SetupTapDevices();
 
     TError InheritXVlan(const TMultiTuple &parentXVlan, TMultiTuple &childXVlan);
     TError InheritProperties(const TMultiTuple &parentProperties, TMultiTuple &childProperties);

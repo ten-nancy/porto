@@ -365,6 +365,53 @@ TError TPath::ChownRecursive(uid_t uid, gid_t gid) const {
     return OK;
 }
 
+static TError ChownRootFile(const TFile &file, const TCred &cred) {
+    struct stat st;
+    auto error = file.Stat(st);
+    if (error)
+        return error;
+
+    uid_t uid = st.st_uid ? (uid_t)-1 : cred.GetUid();
+    gid_t gid = st.st_gid ? (gid_t)-1 : cred.GetGid();
+    if (uid == (uid_t)-1 && gid == (gid_t)-1)
+        return OK;
+
+    if (fchownat(file.Fd, "", uid, gid, AT_EMPTY_PATH))
+        return TError::System("Cannot chown root file {}", file.RealPath());
+    if (S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode))
+        return OK;
+    return file.ProcPath().Chmod(st.st_mode);
+}
+
+TError TPath::ChownRecursiveRootFiles(const TCred &cred) const {
+    TFile root;
+    auto error = root.OpenDirStrict(*this);
+    if (error)
+        return error;
+
+    const TPath path = root.ProcPath();
+    TPathWalk walk;
+    error = walk.Open(path);
+    if (error)
+        return error;
+
+    while (true) {
+        error = walk.Next();
+        if (error || !walk.Path)
+            return error;
+        if (walk.Postorder)
+            continue;
+
+        TFile file;
+        error = file.OpenInRoot(root, path.InnerPath(walk.Path, false), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        if (error)
+            return error;
+        error = ChownRootFile(file, cred);
+        if (error)
+            return error;
+    }
+}
+
 TError TPath::Chmod(const int mode) const {
     int ret = chmod(Path.c_str(), mode);
     if (ret)
@@ -904,7 +951,7 @@ TError TPath::WritePrivate(const std::string &text) const {
     if (!error)
         error = UmountAll();
     if (!error)
-        error = Bind(file.ProcPath());
+        error = BindMount(file, TPath(), TFile(), *this, {}, false);
     (void)temp.Unlink();
     return error;
 }

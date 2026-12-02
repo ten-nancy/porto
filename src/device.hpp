@@ -8,12 +8,14 @@
 #include "util/string.hpp"
 
 class TCgroup;
+class TClient;
 
 struct TDevice {
     TPath Path;
     TPath PathInside;
 
     dev_t Node = 0;
+    // Stored ownership is always relative to the host user namespace.
     uid_t Uid = 0;
     gid_t Gid = 0;
     mode_t Mode = S_IFCHR | 0666;
@@ -34,14 +36,16 @@ struct TDevice {
           Node(node)
     {}
 
-    TError Parse(TTuple &opt, const TCred &cred);
+    TError Parse(const TTuple &opt, const TClient &client);
+    TError LoadAttributes(const rpc::TContainerDevice &spec, const TClient &client);
     std::string FormatNode() const;
     std::string FormatAccess() const;
-    std::string Format() const;
-    TError Makedev(const TPath &root = "/") const;
+    std::string Format(const TClient &client) const;
+    TError Makedev(const TFile &dev, const TCred &cred) const;
+    static TError Remove(const TFile &dev, const TPath &path);
 
-    TError Load(const rpc::TContainerDevice &dev, const TCred &cred);
-    void Dump(rpc::TContainerDevice &dev) const;
+    TError Load(const rpc::TContainerDevice &dev, const TClient &client);
+    void Dump(rpc::TContainerDevice &dev, const TClient &client) const;
 
     bool Allowed() const {
         return MayRead || MayWrite || MayMknod;
@@ -59,10 +63,10 @@ struct TDevices {
 
     TDevices &operator=(const TDevices &other) = default;
 
-    TError Parse(const std::string &str, const TCred &cred);
-    std::string Format() const;
+    TError Parse(const std::string &str, const TClient &client);
+    std::string Format(const TClient &client) const;
 
-    TError Makedev(const TPath &root) const;
+    TError Makedevs(const TFile &dev, const TCred &cred) const;
     TError Apply(const TCgroup &cg) const;
 
     TError InitDefault();

@@ -1,10 +1,13 @@
 #include "device.hpp"
 
 #include "cgroup.hpp"
+#include "client.hpp"
 #include "util/log.hpp"
 
 extern "C" {
+#include <fcntl.h>
 #include <linux/kdev_t.h>
+#include <linux/openat2.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 }
@@ -19,117 +22,56 @@ TError TDevice::CheckPath(const TPath &path) {
     return OK;
 }
 
-TError TDevice::Parse(TTuple &opt, const TCred &cred) {
-    TError error;
-
-    if (opt.size() < 2)
+TError TDevice::Parse(const TTuple &opt, const TClient &client) {
+    if (opt.size() < 2 || opt.size() > 6)
         return TError(EError::InvalidValue, "Invalid device config: " + MergeEscapeStrings(opt, ' '));
 
-    /* <device> [r][w][m][-][?] [path] [mode] [user] [group] */
-    Path = opt[0];
+    rpc::TContainerDevice spec;
+    spec.set_device(opt[0]);
+    spec.set_access(opt[1]);
+    if (opt.size() > 2)
+        spec.set_path(opt[2]);
+    if (opt.size() > 3)
+        spec.set_mode(opt[3]);
+    if (opt.size() > 4)
+        spec.set_user(opt[4]);
+    if (opt.size() > 5)
+        spec.set_group(opt[5]);
+    return Load(spec, client);
+}
 
-    error = TDevice::CheckPath(Path);
-    if (error)
-        return error;
+TError TDevice::LoadAttributes(const rpc::TContainerDevice &spec, const TClient &client) {
+    TCred owner(Uid, Gid);
+    gid_t gid = Gid;
+    unsigned mode = Mode & 0777;
+    TError error;
 
-    MayRead = MayWrite = MayMknod = Wildcard = Optional = false;
-    for (char c: opt[1]) {
-        switch (c) {
-        case 'r':
-            MayRead = true;
-            break;
-        case 'w':
-            MayWrite = true;
-            break;
-        case 'm':
-            MayMknod = true;
-            break;
-        case '*':
-            if (!cred.IsRootUser())
-                return TError(EError::Permission, "{} cannot setup wildcard {}", cred.ToString(), Path);
-            Wildcard = true;
-            break;
-        case '-':
-            Optional = true;
-            break;
-        case '?':
-            Optional = true;
-            break;
-        default:
-            return TError(EError::InvalidValue, "Invalid access: " + opt[1]);
-        }
-    }
-
-    struct stat st;
-    error = Path.StatFollow(st);
-    if (error) {
-        if (error.Errno == ENOENT)
-            return TError(EError::DeviceNotFound, "Device {} does not exists", Path);
-        return error;
-    }
-
-    if (!S_ISCHR(st.st_mode) && !S_ISBLK(st.st_mode))
-        return TError(EError::DeviceNotFound, "Not a device node: {}", Path);
-
-    Node = st.st_rdev;
-    Uid = st.st_uid;
-    Gid = st.st_gid;
-    Mode = st.st_mode;
-
-    /* Initial setup is done in container */
-    if ((MayRead || MayWrite) && !Wildcard)
-        MayMknod = true;
-
-    // FIXME check acl
-    if (MayRead && !TFile::Access(st, cred, TFile::R))
-        return TError(EError::Permission, "{} cannot read device {}", cred.ToString(), Path);
-
-    if (MayWrite && !TFile::Access(st, cred, TFile::W))
-        return TError(EError::Permission, "{} cannot write device {}", cred.ToString(), Path);
-
-    if (opt.size() > 2) {
-        error = TDevice::CheckPath(opt[2]);
+    if (spec.has_user()) {
+        error = client.ResolveUser(spec.user(), owner);
         if (error)
             return error;
-        PathInside = opt[2];
-    } else
-        PathInside = opt[0];
-
-    if (opt.size() > 3) {
-        unsigned mode;
-        error = StringToOct(opt[3], mode);
+    }
+    if (spec.has_group()) {
+        error = client.ResolveGroup(spec.group(), gid);
+        if (error)
+            return error;
+    }
+    if (spec.has_mode()) {
+        error = StringToOct(spec.mode(), mode);
         if (error)
             return error;
         if (mode & ~0777)
-            return TError(EError::InvalidValue, "invalid device mode: " + opt[3]);
-        if ((mode & ~(Mode & 0777)) && cred.GetUid() != Uid && !cred.IsRootUser())
-            return TError(EError::Permission, "{} cannot change device {} permissions {:#o} to {:#o}", cred.ToString(),
-                          Path, Mode & 0777, mode);
-        Mode = mode | (Mode & ~0777);
+            return TError(EError::InvalidValue, "Invalid device mode: " + spec.mode());
     }
 
-    if (opt.size() > 4) {
-        uid_t uid;
-        error = UserId(opt[4], uid);
-        if (error)
-            return error;
-        if (uid != Uid && cred.GetUid() != Uid && !cred.IsRootUser())
-            return TError(EError::Permission, "{} cannot change device {} uid {} to {}", cred.ToString(), Path,
-                          UserName(Uid), UserName(uid));
-        Uid = uid;
-    }
+    if (!client.Cred.IsRootUser() && client.Cred.GetUid() != Uid &&
+        (owner.GetUid() != Uid || gid != Gid || (mode & ~Mode)))
+        return TError(EError::Permission, "{} cannot change device {} ownership or permissions", client.Cred.ToString(),
+                      Path);
 
-    if (opt.size() > 5) {
-        gid_t gid;
-        error = GroupId(opt[5], gid);
-        if (error)
-            return error;
-        if (gid != Gid && cred.GetUid() != Uid && !cred.IsRootUser())
-            return TError(EError::Permission, "{} cannot change device {} gid {} to {}", cred.ToString(), Path,
-                          GroupName(Gid), GroupName(gid));
-        Gid = gid;
-    }
-
+    Uid = owner.GetUid();
+    Gid = gid;
+    Mode = (Mode & ~0777) | mode;
     return OK;
 }
 
@@ -156,121 +98,140 @@ std::string TDevice::FormatAccess() const {
     return perm;
 }
 
-std::string TDevice::Format() const {
-    return fmt::format("{} {} {} {:#o} {} {}", Path, FormatAccess(), PathInside, Mode & 0777, UserName(Uid),
-                       GroupName(Gid));
+std::string TDevice::Format(const TClient &client) const {
+    rpc::TContainerDevice spec;
+    Dump(spec, client);
+    return fmt::format("{} {} {} {} {} {}", spec.device(), spec.access(), spec.path(), spec.mode(), spec.user(),
+                       spec.group());
 }
 
-TError TDevice::Load(const rpc::TContainerDevice &dev, const TCred &cred) {
-    // for consistency with set(string)
-    TTuple cfg = {dev.device(), dev.access()};
-    if (dev.has_path()) {
-        cfg.push_back(dev.path());
-        if (dev.has_mode()) {
-            cfg.push_back(dev.mode());
-            if (dev.has_user()) {
-                cfg.push_back(dev.user());
-                if (dev.has_group()) {
-                    cfg.push_back(dev.group());
-                }
-            }
-        }
+TError TDevice::Load(const rpc::TContainerDevice &spec, const TClient &client) {
+    Path = spec.device();
+    PathInside = spec.has_path() ? spec.path() : spec.device();
+    auto error = CheckPath(Path);
+    if (error)
+        return error;
+    error = CheckPath(PathInside);
+    if (error)
+        return error;
+
+    auto &access = spec.access();
+    if (access.find_first_not_of("rwm*?-") != std::string::npos)
+        return TError(EError::InvalidValue, "Invalid access: " + access);
+
+    MayRead = access.find('r') != std::string::npos;
+    MayWrite = access.find('w') != std::string::npos;
+    Wildcard = access.find('*') != std::string::npos;
+    Optional = access.find_first_of("?-") != std::string::npos;
+    MayMknod = access.find('m') != std::string::npos || ((MayRead || MayWrite) && !Wildcard);
+
+    if (Wildcard && !client.Cred.IsRootUser())
+        return TError(EError::Permission, "{} cannot setup wildcard {}", client.Cred.ToString(), Path);
+
+    struct stat st;
+    error = Path.StatFollow(st);
+    if (error) {
+        if (error.Errno == ENOENT)
+            return TError(EError::DeviceNotFound, "Device {} does not exist", Path);
+        return error;
     }
+    if (!S_ISCHR(st.st_mode) && !S_ISBLK(st.st_mode))
+        return TError(EError::DeviceNotFound, "Not a device node: {}", Path);
 
-    return Parse(cfg, cred);
+    // FIXME check acl
+    if (MayRead && !TFile::Access(st, client.Cred, TFile::R))
+        return TError(EError::Permission, "{} cannot read device {}", client.Cred.ToString(), Path);
+    if (MayWrite && !TFile::Access(st, client.Cred, TFile::W))
+        return TError(EError::Permission, "{} cannot write device {}", client.Cred.ToString(), Path);
+
+    Node = st.st_rdev;
+    Uid = st.st_uid;
+    Gid = st.st_gid;
+    Mode = st.st_mode;
+    return LoadAttributes(spec, client);
 }
 
-void TDevice::Dump(rpc::TContainerDevice &dev) const {
+void TDevice::Dump(rpc::TContainerDevice &dev, const TClient &client) const {
     dev.set_device(Path.ToString());
     dev.set_access(FormatAccess());
     dev.set_path(PathInside.ToString());
     dev.set_mode(fmt::format("{:#o}", Mode & 0777));
-    dev.set_user(UserName(Uid));
-    dev.set_group(GroupName(Gid));
+
+    TCred owner(Uid, Gid);
+    dev.set_user(client.ResolveUser(owner));
+    dev.set_group(client.ResolveGroup(owner));
 }
 
-TError TDevice::Makedev(const TPath &root) const {
-    TPath path = root / PathInside;
-    struct stat st;
-    TError error;
-
-    error = path.DirName().MkdirAll(0755);
+TError TDevice::Makedev(const TFile &dev, const TCred &cred) const {
+    TFile dir, node;
+    auto error = dir.CreateDirAllAt(dev, PathInside.RelativePath("/dev").DirName(),
+                                    {0755, cred, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS});
     if (error)
         return error;
 
     if (Wildcard || !MayMknod)
         return OK;
 
-    if (path.StatFollow(st)) {
+    auto name = PathInside.BaseName();
+    error = dir.MknodAt(name, Mode, Node);
+    if (error && error.Errno != EEXIST)
+        return error;
+    if (!error)
         L_ACT("Make {} device node {} {}:{} {:#o} {}:{}", S_ISBLK(Mode) ? "blk" : "chr", PathInside, major(Node),
               minor(Node), Mode & 0777, Uid, Gid);
-        error = path.Mknod(Mode, Node);
+
+    struct open_how how = {};
+    how.flags = O_PATH | O_NOFOLLOW | O_CLOEXEC;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
+    error = node.OpenHow(dir.Fd, name, how);
+    if (error)
+        return error;
+
+    struct stat st;
+    error = node.Stat(st);
+    if (error)
+        return error;
+    if ((st.st_mode & S_IFMT) != (Mode & S_IFMT) || st.st_rdev != Node)
+        return TError(EError::Busy, "Different device node {} {:#o} {}:{} in container", PathInside, st.st_mode,
+                      major(st.st_rdev), minor(st.st_rdev));
+
+    TPath procPath(fmt::format("/proc/thread-self/fd/{}", node.Fd));
+    if (st.st_mode != Mode) {
+        L_ACT("Update device node {} permissions {:#o}", PathInside, Mode & 0777);
+        error = procPath.Chmod(Mode & 0777);
         if (error)
             return error;
-        error = path.Chown(Uid, Gid);
-        if (error)
-            return error;
-    } else {
-        if ((st.st_mode & S_IFMT) != (Mode & S_IFMT) || st.st_rdev != Node)
-            return TError(EError::Busy, "Different device node {} {:#o} {}:{} in container", PathInside, st.st_mode,
-                          major(st.st_rdev), minor(st.st_rdev));
-        if (st.st_mode != Mode) {
-            L_ACT("Update device node {} permissions {:#o}", PathInside, Mode & 0777);
-            error = path.Chmod(Mode & 0777);
-            if (error)
-                return error;
-        }
-        if (st.st_uid != Uid || st.st_gid != Gid) {
-            L_ACT("Update device node {} owner {}:{}", PathInside, Uid, Gid);
-            error = path.Chown(Uid, Gid);
-            if (error)
-                return error;
-        }
+    }
+    if (st.st_uid != Uid || st.st_gid != Gid) {
+        L_ACT("Update device node {} owner {}:{}", PathInside, Uid, Gid);
+        return procPath.Chown(Uid, Gid);
     }
 
     return OK;
 }
 
-TError TDevices::Parse(const std::string &str, const TCred &cred) {
-    auto devices_cfg = SplitEscapedString(str, ' ', ';');
-    TError error;
+TError TDevice::Remove(const TFile &dev, const TPath &path) {
+    auto error = CheckPath(path);
+    if (error)
+        return error;
+    auto relative = path.RelativePath("/dev");
+    if (relative.DirName() == ".")
+        return dev.UnlinkAt(relative);
 
-    for (auto &cfg: devices_cfg) {
-        if (cfg.size() == 2 && cfg[0] == "preset") {
-            bool found = false;
+    TFile dir;
+    struct open_how how = {};
+    how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
+    error = dir.OpenHow(dev.Fd, relative.DirName(), how);
+    if (error)
+        return error;
+    return dir.UnlinkAt(relative.BaseName());
+}
 
-            for (auto &preset: config().container().device_preset()) {
-                if (preset.preset() != cfg[1])
-                    continue;
-
-                for (auto &device_cfg: preset.device()) {
-                    auto dev = SplitEscapedString(device_cfg, ' ');
-                    TDevice device;
-                    error = device.Parse(dev, cred);
-                    if (error) {
-                        if (error == EError::DeviceNotFound && (device.Optional || AllOptional)) {
-                            L("Skip optional device: {}", error);
-                            continue;
-                        }
-                        return error;
-                    }
-                    L("Add device {} from preset {}", device.Format(), cfg[1]);
-                    Devices.push_back(device);
-                }
-
-                found = true;
-                break;
-            }
-
-            if (!found)
-                return TError(EError::InvalidValue, "Undefined device preset {}", cfg[1]);
-
-            NeedCgroup = true;
-            continue;
-        }
-
+TError TDevices::Parse(const std::string &str, const TClient &client) {
+    for (const auto &cfg: SplitEscapedString(str, ' ', ';')) {
         TDevice device;
-        error = device.Parse(cfg, cred);
+        auto error = device.Parse(cfg, client);
         if (error) {
             if (error == EError::DeviceNotFound && (device.Optional || AllOptional)) {
                 L("Skip optional device: {}", error);
@@ -282,23 +243,22 @@ TError TDevices::Parse(const std::string &str, const TCred &cred) {
             NeedCgroup = true;
         Devices.push_back(device);
     }
-
     return OK;
 }
 
-std::string TDevices::Format() const {
+std::string TDevices::Format(const TClient &client) const {
     std::string str;
-    for (auto &device: Devices)
-        str += device.Format() + "; ";
+    for (const auto &device: Devices)
+        str += device.Format(client) + "; ";
     return str;
 }
 
-TError TDevices::Makedev(const TPath &root) const {
-    for (auto &dev: Devices) {
-        if (!dev.Allowed())
+TError TDevices::Makedevs(const TFile &dev, const TCred &cred) const {
+    for (const auto &device: Devices) {
+        if (!device.Allowed())
             continue;
 
-        auto error = dev.Makedev(root);
+        auto error = device.Makedev(dev, cred);
         if (error)
             return error;
     }
@@ -427,7 +387,7 @@ TError TDevices::InitDefault() {
 
     AllOptional = true;
 
-    error = Parse(config().container().extra_devices(), TCred(RootUser, RootGroup));
+    error = Parse(config().container().extra_devices(), SystemClient);
     if (error)
         return error;
 

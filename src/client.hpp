@@ -96,6 +96,11 @@ public:
     TError LockContainer(const std::shared_ptr<TContainer> &ct);
     void ReleaseContainer(bool locked = false);
 
+    TError ResolveUser(const std::string &user, TCred &cred) const;
+    TError ResolveGroup(const std::string &group, gid_t &gid) const;
+    std::string ResolveUser(const TCred &cred) const;
+    std::string ResolveGroup(const TCred &cred) const;
+
     TPath ComposePath(const TPath &path);
     TPath ResolvePath(const TPath &path);
 

@@ -27,17 +27,19 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common.hpp"
+#include "config.hpp"
 #include "rpc.pb.h"
-#include "task.pb.h"
+#include "src/task.hpp"
 #include "util/log.hpp"
 
 using std::string;
 using std::vector;
 static string Binary, Self, Init;
-static bool CloseStdio;
+static bool CloseStdio, HideProc;
 #define CHECK(expr)                                                                 \
     do {                                                                            \
         if (!(expr)) {                                                              \
@@ -122,155 +124,91 @@ static void Write(int fd, const void *data, size_t size) {
     }
 }
 
-static bool Exact(int fd, void *data, size_t size) {
-    size_t done = 0;
-    while (done < size) {
-        auto count = recv(fd, static_cast<char *>(data) + done, size - done, 0);
-        if (count < 0 && errno == EINTR)
-            continue;
-        if (!count) {
-            CHECK(!done);
-            return false;
-        }
-        CHECK(count > 0);
-        done += count;
-    }
-    return true;
-}
-
-static void SendFd(int socket, int fd) {
-    char byte = 'F';
-    iovec io{&byte, 1};
-    union {
-        cmsghdr Align;
-        char Data[CMSG_SPACE(sizeof(int))];
-    } control{};
-    msghdr msg{};
-    msg.msg_iov = &io;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.Data;
-    msg.msg_controllen = sizeof(control.Data);
-    auto cmsg = CMSG_FIRSTHDR(&msg);
-    cmsg->cmsg_level = SOL_SOCKET;
-    cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN(sizeof(fd));
-    memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
-    CHECK(sendmsg(socket, &msg, MSG_NOSIGNAL) == 1);
-}
-
-static int ReceiveFd(int socket) {
-    char byte;
-    iovec io{&byte, 1};
-    union {
-        cmsghdr Align;
-        char Data[CMSG_SPACE(sizeof(int))];
-    } control{};
-    msghdr msg{};
-    msg.msg_iov = &io;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.Data;
-    msg.msg_controllen = sizeof(control.Data);
-    CHECK(recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) == 1);
-    CHECK(!(msg.msg_flags & MSG_CTRUNC));
-    auto cmsg = CMSG_FIRSTHDR(&msg);
-    CHECK(cmsg && !CMSG_NXTHDR(&msg, cmsg));
-    CHECK(cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS);
-    CHECK(cmsg->cmsg_len == CMSG_LEN(sizeof(int)));
-    int fd;
-    memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
-    return fd;
-}
-
-static pid_t ReceivePid(int socket) {
-    TFd received(ReceiveFd(socket));
-    std::istringstream info(Read("/proc/self/fdinfo/" + std::to_string(received.Fd)));
-    string line;
-    while (std::getline(info, line))
-        if (line.compare(0, 4, "Pid:") == 0)
-            return atoi(line.c_str() + 4);
-    CHECK(false);
-    return -1;
-}
-
 struct TResponse {
     vector<int> Errors;
     string Text;
-    std::map<int, pid_t> Pids;
+    string Network;
+    TTask WaitTask, Task;
+    pid_t TaskVPid = 0;
     std::map<pid_t, int> Statuses;
     pid_t Runner;
 };
 
-static void Receive(int socket, TResponse &result) {
-    int code;
-    while (Exact(socket, &code, sizeof(code))) {
-        if (code == 8321) {
-            int header[3];
-            CHECK(Exact(socket, header, sizeof(header)));
-            CHECK(header[2] >= 0 && header[2] <= 16 * 1024 * 1024);
-            result.Text.resize(header[2]);
-            if (header[2])
-                CHECK(Exact(socket, &result.Text[0], header[2]));
-            result.Errors.push_back(header[0]);
-            code = 0;
-            Write(socket, &code, sizeof(code));
-            if (header[0])
-                return;
-            CHECK(header[1] == 0 && result.Text.empty());
-        } else {
-            CHECK(code == 8322 || code == 8323);
-            CHECK(!result.Pids.count(code));
-            result.Pids[code] = ReceivePid(socket);
-            CHECK(result.Pids[code] > 0);
+static void Receive(TTaskEnv &env, TResponse &result) {
+    env.SetupNetwork = [&result](const TNamespaceFd &net) {
+        CHECK(result.WaitTask.Pid > 0 && !result.Task.Pid);
+        CHECK(result.Network.empty());
+        result.Network = Link("/proc/self/fd/" + std::to_string(net.GetFd()));
+        CHECK(result.Network == Link(Proc(result.WaitTask.Pid) + "/ns/net"));
+        return OK;
+    };
+    for (;;) {
+        int value;
+        auto error = env.Sock.RecvInt(value);
+        if (error == EError::NoValue)
+            return;
+        CHECK(!error);
+        auto code = TaskMsg(value);
+        if (code == TaskMsg::WaitPid)
+            CHECK(!result.Task.Pid);
+        if (code == TaskMsg::TaskPid) {
+            CHECK(result.WaitTask.Pid > 0);
+            CHECK(env.Spec.has_net_fd() || !result.Network.empty());
         }
+        TError childError;
+        error = env.HandleTaskMessage(code, childError);
+        if (code == TaskMsg::Error) {
+            result.Errors.push_back(childError.Error);
+            result.Text = childError.Text;
+            CHECK(childError || (!childError.Errno && result.Text.empty()));
+        }
+        CHECK(!error || childError);
+        if (childError)
+            return;
     }
 }
 
-static pid_t Launch(int socket) {
+static pid_t Launch(TUnixSocket &socket) {
+    TUnixSocket child;
+    CHECK(!TUnixSocket::SocketPair(socket, child));
+    timeval timeout{10, 0};
+    CHECK(!setsockopt(socket.Fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (pid)
         return pid;
-    CHECK(dup2(socket, 3) == 3);
-    CHECK(!fcntl(3, F_SETFD, 0));
-    rlimit limit;
-    CHECK(!getrlimit(RLIMIT_NOFILE, &limit));
-    for (rlim_t fd = 4; fd < limit.rlim_cur; ++fd)
-        close(fd);
+    CHECK(dup2(child.Fd, TaskSocketFd) == TaskSocketFd);
+    CHECK(!fcntl(TaskSocketFd, F_SETFD, 0));
+    TFile::CloseAllExcept({STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO, TaskSocketFd});
     if (CloseStdio)
         for (int fd = 0; fd < 3; ++fd)
             close(fd);
+    if (HideProc) {
+        CHECK(!unshare(CLONE_NEWNS));
+        CHECK(!mount("tmpfs", "/proc", "tmpfs", 0, "mode=755"));
+    }
     char *args[] = {const_cast<char *>(Binary.c_str()), const_cast<char *>("run"), nullptr};
     char *env[] = {nullptr};
     execve(Binary.c_str(), args, env);
     _exit(127);
 }
 
-static TResponse Exchange(const string &data, const vector<int> &fds = {}) {
-    int pair[2];
-    CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
-    TFd parent(pair[0]), child(pair[1]);
-    timeval timeout{10, 0};
-    CHECK(!setsockopt(parent.Fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
-    TResponse result;
-    result.Runner = Launch(child.Fd);
-    // Close the child's endpoint before waiting for EOF.
-    close(child.Fd);
-    child.Fd = -1;
-    int size = data.size();
-    Write(parent.Fd, &size, sizeof(size));
-    Write(parent.Fd, data.data(), data.size());
-    size = fds.size();
-    Write(parent.Fd, &size, sizeof(size));
-    for (int fd: fds)
-        SendFd(parent.Fd, fd);
-    Receive(parent.Fd, result);
-    return result;
+static TDevices DefaultDevices() {
+    TDevices devices;
+    devices.Devices.emplace_back("/dev/null", makedev(1, 3));
+    return devices;
 }
 
-static TResponse Exchange(const runtime::TTaskSpec &spec, const vector<int> &fds = {}) {
-    string data;
-    CHECK(spec.SerializeToString(&data));
-    return Exchange(data, fds);
+static TResponse Exchange(const runtime::TTaskSpec &spec, const vector<int> &fds = {},
+                          const TDevices &devices = DefaultDevices()) {
+    TResponse result;
+    TTaskEnv env(result.WaitTask, result.Task, result.TaskVPid);
+    env.Spec = spec;
+    env.Devices = devices;
+    result.Runner = Launch(env.Sock);
+    CHECK(!SendTask(env.Sock, spec, fds));
+    Receive(env, result);
+    return result;
 }
 
 static void Reap(TResponse &result) {
@@ -281,7 +219,7 @@ static void Reap(TResponse &result) {
         CHECK(pid > 0);
         result.Statuses[pid] = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
     } while (!result.Statuses.count(result.Runner) ||
-             (result.Pids.count(8322) && !result.Statuses.count(result.Pids.at(8322))));
+             (result.WaitTask.Pid && !result.Statuses.count(result.WaitTask.Pid)));
 }
 
 static TResponse Run(const runtime::TTaskSpec &spec, const vector<int> &fds = {}) {
@@ -292,14 +230,14 @@ static TResponse Run(const runtime::TTaskSpec &spec, const vector<int> &fds = {}
 
 static void Success(const TResponse &result, int status = 0) {
     CHECK(result.Errors == vector<int>{0});
-    CHECK(result.Pids.size() == 2);
-    CHECK(result.Statuses.at(result.Pids.at(8322)) == status);
+    CHECK(result.WaitTask.Pid > 0 && result.Task.Pid > 0);
+    CHECK(result.Statuses.at(result.WaitTask.Pid) == status);
     for (auto entry: result.Statuses)
-        CHECK(entry.second == 0 || entry.first == result.Pids.at(8322));
+        CHECK(entry.second == 0 || entry.first == result.WaitTask.Pid);
 }
 
 static void Stop(TResponse &result) {
-    CHECK(!kill(result.Pids.at(8322), SIGKILL));
+    CHECK(!kill(result.WaitTask.Pid, SIGKILL));
     Reap(result);
     Success(result, -SIGKILL);
 }
@@ -318,11 +256,9 @@ static runtime::TTaskSpec Spec(const vector<string> &argv = {"/bin/true"}) {
     auto mount = spec.mutable_mount();
     mount->set_cwd("/");
     mount->set_root("/");
-    mount->set_host_root("/");
     mount->set_root_ro(false);
     mount->set_bind_porto_sock(false);
-    mount->set_isolate_run(false);
-    mount->set_run_size(0);
+    mount->set_run_size(1024 * 1024);
     mount->set_systemd("");
     mount->set_bind_uid(0);
     mount->set_bind_gid(0);
@@ -331,9 +267,7 @@ static runtime::TTaskSpec Spec(const vector<string> &argv = {"/bin/true"}) {
     mount->set_cgroup2(false);
     mount->set_hugetlb(false);
     mount->set_enable_tracefs(false);
-    mount->set_rw_net_cgroups(false);
-    mount->set_dev_size(0);
-    mount->set_devpts_max(0);
+    mount->set_devpts_max(4);
     for (int i = 0; i < 3; ++i)
         spec.add_streams()->set_source(runtime::TStreamSpec::Null);
     return spec;
@@ -461,7 +395,7 @@ static void ExitTest() {
     for (auto command: {"exit 130", "kill -TERM $$"}) {
         auto result = Run(Spec({"/bin/sh", "-c", command}));
         Success(result, command[0] == 'e' ? 130 : -SIGTERM);
-        CHECK(result.Pids.at(8322) == result.Pids.at(8323));
+        CHECK(result.WaitTask.Pid == result.Task.Pid);
     }
 }
 
@@ -484,7 +418,7 @@ static void QuadroTest() {
     TFd init(open(Init.c_str(), O_RDONLY));
     auto result = Run(spec, {init.Fd});
     Success(result, 23);
-    CHECK(result.Pids.at(8322) != result.Pids.at(8323));
+    CHECK(result.WaitTask.Pid != result.Task.Pid);
 }
 
 static void LowTest() {
@@ -513,7 +447,7 @@ static void MetaTest() {
     TFd init(open(Init.c_str(), O_RDONLY));
     auto result = Exchange(spec, {init.Fd});
     struct stat actual, expected;
-    CHECK(!stat((Proc(result.Pids.at(8323)) + "/exe").c_str(), &actual));
+    CHECK(!stat((Proc(result.Task.Pid) + "/exe").c_str(), &actual));
     CHECK(!stat(Init.c_str(), &expected));
     CHECK(actual.st_ino == expected.st_ino && actual.st_dev == expected.st_dev);
     Stop(result);
@@ -534,20 +468,132 @@ static void MountTest() {
     CHECK(MountState() == before);
 }
 
-static void RootMounts(runtime::TTaskSpec &spec) {
-    spec.mutable_mount()->set_run_size(1024 * 1024);
-    spec.mutable_mount()->set_dev_size(1024 * 1024);
-    spec.mutable_mount()->set_devpts_max(4);
-    auto link = spec.mutable_mount()->add_symlink();
-    link->set_path("/test-link");
-    link->set_target("/dev/null");
-    auto device = spec.add_devices();
-    device->set_path("/dev/null");
-    device->set_node(makedev(1, 3));
-    device->set_uid(0);
-    device->set_gid(0);
-    device->set_mode(S_IFCHR | 0666);
-    device->set_may_mknod(true);
+static void DeviceNodeSymlinkTest() {
+    CHECK(!mkdir("/run/dev", 0755));
+    CHECK(!mknod("/run/outside", S_IFCHR | 0600, makedev(1, 3)));
+    struct stat before, after;
+    CHECK(!stat("/run/outside", &before));
+    TFile dev;
+    CHECK(!dev.OpenDir("/run/dev"));
+    TDevice node("/dev/null", makedev(1, 3));
+    node.Mode = S_IFCHR | 0640;
+    node.Uid = 1234;
+    node.Gid = 5678;
+
+    for (auto target: {"/run/outside", "../outside", "/run/missing"}) {
+        CHECK(!symlink(target, "/run/dev/null"));
+        CHECK(node.Makedev(dev, TCred(0, 0)));
+        CHECK(!stat("/run/outside", &after));
+        CHECK(after.st_ino == before.st_ino && after.st_rdev == before.st_rdev);
+        CHECK(after.st_mode == before.st_mode);
+        CHECK(after.st_uid == before.st_uid && after.st_gid == before.st_gid);
+        CHECK(!lstat("/run/dev/null", &after));
+        CHECK(S_ISLNK(after.st_mode));
+        CHECK(after.st_uid == 0 && after.st_gid == 0);
+        CHECK(!unlink("/run/dev/null"));
+    }
+    CHECK(access("/run/missing", F_OK) < 0 && errno == ENOENT);
+}
+
+static void DeviceNodeUpdateTest() {
+    CHECK(!mkdir("/run/dev", 0755));
+    TFile dev;
+    CHECK(!dev.OpenDir("/run/dev"));
+    TDevice node("/dev/sub/node", makedev(1, 3));
+    node.Mode = S_IFCHR | 0640;
+    node.Uid = 1234;
+    node.Gid = 5678;
+    CHECK(!node.Makedev(dev, TCred(0, 0)));
+    struct stat info;
+    CHECK(!stat("/run/dev/sub/node", &info));
+    CHECK(info.st_mode == node.Mode && info.st_rdev == node.Node);
+    CHECK(info.st_uid == node.Uid && info.st_gid == node.Gid);
+
+    node.Mode = S_IFCHR | 0600;
+    node.Uid = 4321;
+    node.Gid = 1234;
+    CHECK(!node.Makedev(dev, TCred(0, 0)));
+    CHECK(!stat("/run/dev/sub/node", &info));
+    CHECK(info.st_mode == node.Mode && info.st_rdev == node.Node);
+    CHECK(info.st_uid == node.Uid && info.st_gid == node.Gid);
+    CHECK(!TDevice::Remove(dev, node.PathInside));
+    CHECK(access("/run/dev/sub/node", F_OK) < 0 && errno == ENOENT);
+}
+
+static void DeviceReadonlyTest() {
+    CHECK(!mkdir("/run/dev", 0755));
+    TFile dev;
+    CHECK(!dev.OpenDir("/run/dev"));
+    TDevice node("/dev/node", makedev(1, 3));
+    node.Mode = S_IFCHR | 0600;
+    CHECK(!node.Makedev(dev, TCred(0, 0)));
+    CHECK(!mount("/run/dev", "/run/dev", nullptr, MS_BIND, nullptr));
+    CHECK(!mount(nullptr, "/run/dev", nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr));
+    CHECK(!dev.OpenDir("/run/dev"));
+    CHECK(!node.Makedev(dev, TCred(0, 0)));
+
+    node.Mode = S_IFCHR | 0640;
+    CHECK(node.Makedev(dev, TCred(0, 0)).Errno == EROFS);
+}
+
+static void DeviceThreadFdTest() {
+    CHECK(!mkdir("/run/dev", 0755));
+    TFile dev;
+    CHECK(!dev.OpenDir("/run/dev"));
+    TDevice node("/dev/node", makedev(1, 3));
+    node.Mode = S_IFCHR | 0600;
+    node.Uid = 1234;
+    node.Gid = 5678;
+    std::thread worker([&] {
+        CHECK(!unshare(CLONE_FILES));
+        CHECK(!node.Makedev(dev, TCred(0, 0)));
+        node.Mode = S_IFCHR | 0640;
+        CHECK(!node.Makedev(dev, TCred(0, 0)));
+    });
+    worker.join();
+    struct stat info;
+    CHECK(!stat("/run/dev/node", &info));
+    CHECK(info.st_mode == node.Mode && info.st_rdev == node.Node);
+    CHECK(info.st_uid == node.Uid && info.st_gid == node.Gid);
+}
+
+static void DeviceParentSymlinkTest() {
+    CHECK(!mkdir("/run/dev", 0755));
+    CHECK(!mkdir("/run/outside", 0755));
+    TFile dev, outside;
+    CHECK(!dev.OpenDir("/run/dev"));
+    CHECK(!outside.Create("/run/outside/marker", O_WRONLY | O_CREAT | O_CLOEXEC, 0600));
+    CHECK(!outside.WriteAll("unchanged"));
+    CHECK(!symlink("/run/outside", "/run/dev/sub"));
+
+    TDevice node("/dev/sub/node", makedev(1, 3));
+    CHECK(node.Makedev(dev, TCred(0, 0)));
+    CHECK(access("/run/outside/node", F_OK) < 0 && errno == ENOENT);
+    CHECK(TDevice::Remove(dev, "/dev/sub/marker"));
+    CHECK(Read("/run/outside/marker") == "unchanged");
+
+    CHECK(!unlink("/run/dev/sub"));
+    CHECK(!mkdir("/run/dev/sub", 0755));
+    CHECK(!symlink("/run/outside/marker", "/run/dev/sub/marker"));
+    CHECK(!TDevice::Remove(dev, "/dev/sub/marker"));
+    CHECK(access("/run/dev/sub/marker", F_OK) < 0 && errno == ENOENT);
+    CHECK(Read("/run/outside/marker") == "unchanged");
+}
+
+static void PrepareRunDirectories(const string &root) {
+    for (auto path: {"/run", "/run/portorun-service", "/run/portorun-service/nested"})
+        CHECK(!mkdir((root + path).c_str(), 0755));
+}
+
+static void CheckFreshRun(const string &root) {
+    CHECK(access((root + "/run/portorun-service").c_str(), F_OK) < 0 && errno == ENOENT);
+    CHECK(access((root + "/run/portorun-discarded").c_str(), F_OK) < 0 && errno == ENOENT);
+    struct stat info;
+    for (auto path: {"/run/lock", "/run/shm", "/dev/shm"}) {
+        CHECK(!stat((root + path).c_str(), &info));
+        CHECK(S_ISDIR(info.st_mode) && (info.st_mode & 07777) == 01777);
+        CHECK(info.st_uid == 0 && info.st_gid == 0);
+    }
 }
 
 static void RootTest() {
@@ -557,13 +603,17 @@ static void RootTest() {
     spec.set_isolate(true);
     spec.set_new_mount_ns(true);
     spec.set_init_fd(0);
-    TTemp directory;
-    spec.mutable_mount()->set_root(directory.Path);
-    RootMounts(spec);
+    // RunCase mounts a private tmpfs at /run, including this test's fixtures.
+    spec.mutable_mount()->set_root("/run/portorun-root");
+    CHECK(!mkdir(spec.mount().root().c_str(), 0755));
+    PrepareRunDirectories(spec.mount().root());
+    auto link = spec.mutable_mount()->add_symlink();
+    link->set_path("/test-link");
+    link->set_target("/dev/null");
     TFd init(open(Init.c_str(), O_RDONLY));
     auto result = Exchange(spec, {init.Fd});
     CHECK(result.Errors == vector<int>{0});
-    string root = Proc(result.Pids.at(8323)) + "/root";
+    string root = Proc(result.Task.Pid) + "/root";
     struct stat info;
     CHECK(!stat((root + "/dev/null").c_str(), &info));
     CHECK(S_ISCHR(info.st_mode) && info.st_rdev == makedev(1, 3));
@@ -572,9 +622,102 @@ static void RootTest() {
     CHECK(Link(root + "/test-link") == "dev/null");
     CHECK(Read(root + "/proc/1/status").find("Pid:\t1\n") != string::npos);
     CHECK(ReadOnly(root + "/proc/sys"));
-    CHECK(access((directory.Path + "/dev/null").c_str(), F_OK) < 0 && errno == ENOENT);
+    CheckFreshRun(root);
+    CHECK(access((spec.mount().root() + "/dev/null").c_str(), F_OK) < 0 && errno == ENOENT);
     Stop(result);
+    CHECK(!access((spec.mount().root() + "/run/portorun-service/nested").c_str(), F_OK));
     CHECK(MountState() == before);
+}
+
+static void PrepareRunMounts() {
+    CHECK(!mkdir("/run/portorun-service", 0755));
+    CHECK(!mkdir("/run/portorun-service/nested", 0755));
+    CHECK(!mount("tmpfs", "/run/portorun-service/nested", "tmpfs", 0, "mode=755"));
+    std::ofstream marker("/run/portorun-service/nested/marker");
+    marker << "parent mount";
+    marker.close();
+    CHECK(marker.good());
+    std::ofstream discarded("/run/portorun-discarded");
+    discarded << "not a mount";
+    discarded.close();
+    CHECK(discarded.good());
+}
+
+static void FreshRunTest() {
+    auto before = MountState();
+    PrepareRunMounts();
+    auto spec = Spec();
+    spec.set_meta(true);
+    spec.set_isolate(true);
+    spec.set_new_mount_ns(true);
+    spec.set_init_fd(0);
+    TFd init(open(Init.c_str(), O_RDONLY));
+    auto result = Exchange(spec, {init.Fd});
+    CHECK(result.Errors == vector<int>{0});
+    const string root = Proc(result.Task.Pid) + "/root";
+    CheckFreshRun(root);
+    Stop(result);
+    CHECK(Read("/run/portorun-service/nested/marker") == "parent mount");
+    CHECK(Read("/run/portorun-discarded") == "not a mount");
+    CHECK(MountState() == before);
+}
+
+static void PrepareInheritedDev() {
+    // All mounts are private to RunCase; keep null available to the launcher.
+    CHECK(!mount("tmpfs", "/dev", "tmpfs", 0, "mode=755"));
+    CHECK(!mknod("/dev/null", S_IFCHR | 0666, makedev(1, 3)));
+    std::ofstream marker("/dev/portorun-inherited");
+    marker << "parent device tree";
+    marker.close();
+    CHECK(marker.good());
+}
+
+static void FreshDevTest() {
+    auto before = MountState();
+    PrepareInheritedDev();
+    auto spec = Spec();
+    spec.set_meta(true);
+    spec.set_isolate(true);
+    spec.set_new_mount_ns(true);
+    spec.set_init_fd(0);
+    TFd init(open(Init.c_str(), O_RDONLY));
+    auto result = Exchange(spec, {init.Fd});
+    CHECK(result.Errors == vector<int>{0});
+    const string root = Proc(result.Task.Pid) + "/root";
+    CHECK(!access((root + "/dev/null").c_str(), F_OK));
+    CHECK(access((root + "/dev/portorun-inherited").c_str(), F_OK) < 0 && errno == ENOENT);
+    CHECK(ReadOnly(root + "/proc/kcore"));
+    TFd kcore(open((root + "/proc/kcore").c_str(), O_RDONLY | O_CLOEXEC));
+    char byte;
+    CHECK(read(kcore.Fd, &byte, 1) == 0);
+    Stop(result);
+    CHECK(Read("/dev/portorun-inherited") == "parent device tree");
+    CHECK(!access("/dev/null", F_OK));
+    CHECK(MountState() == before);
+}
+
+static void CheckPtmx(const string &root) {
+    CHECK(Link(root + "/dev/ptmx") == "pts/ptmx");
+    struct stat info;
+    for (auto path: {"/dev/ptmx", "/dev/pts/ptmx"}) {
+        CHECK(!stat((root + path).c_str(), &info));
+        CHECK(S_ISCHR(info.st_mode) && info.st_rdev == makedev(5, 2));
+        CHECK((info.st_mode & 07777) == 0666);
+        CHECK(info.st_uid == 0 && info.st_gid == 0);
+    }
+}
+
+static void PtmxTest() {
+    auto spec = Spec();
+    spec.set_meta(true);
+    spec.set_isolate(true);
+    spec.set_new_mount_ns(true);
+    spec.set_init_fd(0);
+    TFd init(open(Init.c_str(), O_RDONLY));
+    auto result = Exchange(spec, {init.Fd});
+    CHECK(result.Errors == vector<int>{0});
+    CheckPtmx(Proc(result.Task.Pid) + "/root");
+    Stop(result);
 }
 
 static void NamespaceAnchor(const string &root, int ready) {
@@ -596,9 +739,9 @@ static void NamespaceAnchor(const string &root, int ready) {
     _exit(0);
 }
 
-struct TParent {
+struct TNamespaceParent {
     pid_t Anchor, Pid;
-    explicit TParent(const string &root = "/") {
+    explicit TNamespaceParent(const string &root = "/") {
         int ready[2];
         CHECK(!pipe2(ready, O_CLOEXEC));
         Anchor = fork();
@@ -617,7 +760,7 @@ struct TParent {
         CHECK(bool(children >> Pid));
         CHECK(!(children >> byte));
     }
-    ~TParent() {
+    ~TNamespaceParent() {
         kill(Pid, SIGKILL);
         int status;
         CHECK(waitpid(Anchor, &status, 0) == Anchor);
@@ -625,19 +768,19 @@ struct TParent {
 };
 
 static void SharedTest() {
-    TParent parent;
+    TNamespaceParent parent;
     TFd pidfd(syscall(SYS_pidfd_open, parent.Pid, 0));
     for (auto command: {"exit 130", "kill -TERM $$"}) {
         auto spec = Spec({"/bin/sh", "-c", command});
         spec.set_pid_fd(0);
         auto result = Run(spec, {pidfd.Fd});
         Success(result, command[0] == 'e' ? 130 : -SIGTERM);
-        CHECK(result.Pids.at(8322) == result.Pids.at(8323));
+        CHECK(result.WaitTask.Pid == result.Task.Pid);
     }
 }
 
 static void TripleTest() {
-    TParent parent;
+    TNamespaceParent parent;
     TFd pidfd(syscall(SYS_pidfd_open, parent.Pid, 0));
     auto spec = Probe("pid");
     spec.set_isolate(true);
@@ -645,28 +788,47 @@ static void TripleTest() {
     CHECK(Capture(spec, {pidfd.Fd}) == "1\n");
 }
 
+static void CheckParentNamespaces(const TResponse &result, pid_t parent, const string &cwd) {
+    for (auto kind: {"ipc", "uts", "pid", "mnt", "cgroup", "net"})
+        CHECK(Link(Proc(result.Task.Pid) + "/ns/" + kind) == Link(Proc(parent) + "/ns/" + kind));
+    CHECK(Link(Proc(result.WaitTask.Pid) + "/root") == "/");
+    CHECK(Link(Proc(result.Task.Pid) + "/root") == "/");
+    CHECK(Link(Proc(result.Task.Pid) + "/cwd") == cwd);
+}
+
 static void ParentTest() {
     TTemp directory;
     CHECK(!mkdir((directory.Path + "/work").c_str(), 0755));
-    TParent parent(directory.Path);
+    TNamespaceParent parent(directory.Path);
     TFd pidfd(syscall(SYS_pidfd_open, parent.Pid, 0)), init(open(Init.c_str(), O_RDONLY));
+    TFd net(open((Proc(parent.Pid) + "/ns/net").c_str(), O_RDONLY));
     auto spec = Spec();
     spec.set_meta(true);
     spec.set_pid_fd(0);
     spec.set_init_fd(1);
+    spec.set_net_fd(2);
     spec.mutable_mount()->set_cwd(".");
-    auto result = Exchange(spec, {pidfd.Fd, init.Fd});
+    auto result = Exchange(spec, {pidfd.Fd, init.Fd, net.Fd});
     CHECK(result.Errors == vector<int>{0});
-    for (auto kind: {"ipc", "uts", "pid", "mnt", "cgroup", "net"})
-        CHECK(Link(Proc(result.Pids.at(8323)) + "/ns/" + kind) == Link(Proc(parent.Pid) + "/ns/" + kind));
-    CHECK(Link(Proc(result.Pids.at(8322)) + "/root") == "/");
-    CHECK(Link(Proc(result.Pids.at(8323)) + "/root") == "/");
-    CHECK(Link(Proc(result.Pids.at(8323)) + "/cwd") == directory.Path + "/work");
+    CheckParentNamespaces(result, parent.Pid, directory.Path + "/work");
     Stop(result);
 }
 
+static void NewNetworkTest() {
+    TNamespaceParent parent;
+    TFd pidfd(syscall(SYS_pidfd_open, parent.Pid, 0)), output(Temporary());
+    auto spec = Probe("net");
+    spec.set_pid_fd(0);
+    Redirect(spec, 1, 1);
+    auto result = Run(spec, {pidfd.Fd, output.Fd});
+    Success(result);
+    CHECK(result.Network != Link("/proc/self/ns/net"));
+    CHECK(result.Network != Link(Proc(parent.Pid) + "/ns/net"));
+    CHECK(Output(output.Fd) == result.Network + "\n");
+}
+
 static void NetworkTest() {
-    TParent parent;
+    TNamespaceParent parent;
     TFd pidfd(syscall(SYS_pidfd_open, parent.Pid, 0)), net(open("/proc/self/ns/net", O_RDONLY));
     CHECK(Link(Proc(parent.Pid) + "/ns/net") != Link("/proc/self/ns/net"));
     auto spec = Probe("net");
@@ -677,7 +839,23 @@ static void NetworkTest() {
 
 static void Rejected(const TResponse &result) {
     CHECK(!result.Errors.empty() && result.Errors.back() != 0);
-    CHECK(result.Pids.empty());
+    CHECK(!result.WaitTask.Pid && !result.Task.Pid);
+}
+
+static void ChildReadyFailureTest() {
+    HideProc = true;
+    auto result = Run(Spec());
+    CHECK(!result.Errors.empty() && result.Errors.back() != 0);
+    CHECK(result.WaitTask.Pid > 0 && !result.Task.Pid);
+    CHECK(result.Text.find("/proc/thread-self/ns/net") != string::npos);
+}
+
+static void InvalidNetworkFdTest() {
+    auto spec = Spec();
+    for (int fd: {-1, 0}) {
+        spec.set_net_fd(fd);
+        Rejected(Run(spec));
+    }
 }
 
 static void DeadTest() {
@@ -769,7 +947,13 @@ static void ExecTest() {
 }
 
 static void MalformedTest() {
-    auto result = Exchange(string(1, '\x80'));
+    TResponse result;
+    TTaskEnv env(result.WaitTask, result.Task, result.TaskVPid);
+    result.Runner = Launch(env.Sock);
+    int size = 1;
+    Write(env.Sock.Fd, &size, sizeof(size));
+    Write(env.Sock.Fd, "\x80", size);
+    Receive(env, result);
     Reap(result);
     Rejected(result);
 }
@@ -812,12 +996,10 @@ static void FdsTest() {
 }
 
 static void PeerTest() {
-    int pair[2];
-    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    TUnixSocket socket;
     TResponse result;
-    result.Runner = Launch(pair[1]);
-    close(pair[0]);
-    close(pair[1]);
+    result.Runner = Launch(socket);
+    socket.Close();
     Reap(result);
     CHECK(!result.Statuses.empty());
 }
@@ -853,10 +1035,21 @@ static const TCase Cases[] = {{"true", TrueTest}, {"exit_status", ExitTest}, {"s
                               {"meta_init", MetaTest},
                               {"isolated_pid_namespace", IsolateTest},
                               {"mount_namespace_proc_protection", MountTest},
+                              {"device_node_rejects_symlinks", DeviceNodeSymlinkTest},
+                              {"device_node_updates", DeviceNodeUpdateTest},
+                              {"device_node_readonly", DeviceReadonlyTest},
+                              {"device_node_thread_fd", DeviceThreadFdTest},
+                              {"device_parent_rejects_symlinks", DeviceParentSymlinkTest},
                               {"temporary_root_mounts_devices_symlinks", RootTest},
+                              {"fresh_run_discards_inherited_mounts", FreshRunTest},
+                              {"fresh_dev_masks_kcore", FreshDevTest},
+                              {"devpts_ptmx_defaults", PtmxTest},
                               {"triple_fork_nested_pid_namespace", TripleTest},
                               {"parent_pidfd_namespaces_root_cwd", ParentTest},
+                              {"new_network_namespace", NewNetworkTest},
                               {"parent_pidfd_network_override", NetworkTest},
+                              {"invalid_network_fd", InvalidNetworkFdTest},
+                              {"child_ready_preparation_failure", ChildReadyFailureTest},
                               {"dead_parent_pidfd", DeadTest},
                               {"parent_pidfd_rejects_namespace_fd", NamespaceFdTest},
                               {"credentials_caps_umask", CredsTest},
@@ -909,6 +1102,7 @@ int main(int argc, char **argv) {
     Init = Binary.substr(0, Binary.rfind('/') + 1) + "portoinit";
     CHECK(!access(Binary.c_str(), X_OK));
     CHECK(!prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0));
+    config().mutable_container()->set_dev_size(1024 * 1024);
     int failures = 0, count = 0;
     for (auto &test: Cases) {
         if (argc > 1 && string(argv[1]) != test.Name)

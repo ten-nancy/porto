@@ -386,6 +386,55 @@ void TClient::ReleaseContainer(bool containers_locked) {
     }
 }
 
+TError TClient::ResolveUser(const std::string &user, TCred &cred) const {
+    auto error = cred.Init(user);
+    if (error) {
+        uid_t uid;
+        error = UserId(user, uid);
+        if (error)
+            return error;
+        cred.SetUid(uid);
+    }
+
+    auto ct = ClientContainer->UserNsContainer();
+    if (ct && cred.IsRootUser())
+        cred = ct->TaskCred;
+    else if (ct && cred.GetUid() == ct->TaskCred.GetUid())
+        return TError(EError::InvalidValue, "Unmapped user {}", user);
+    return OK;
+}
+
+TError TClient::ResolveGroup(const std::string &group, gid_t &gid) const {
+    auto error = GroupId(group, gid);
+    if (error)
+        return error;
+
+    auto ct = ClientContainer->UserNsContainer();
+    if (ct && gid == RootGroup)
+        gid = ct->TaskCred.GetGid();
+    else if (ct && gid == ct->TaskCred.GetGid())
+        return TError(EError::InvalidValue, "Unmapped group {}", group);
+    return OK;
+}
+
+std::string TClient::ResolveUser(const TCred &cred) const {
+    auto ct = ClientContainer->UserNsContainer();
+    if (ct && cred.GetUid() == ct->TaskCred.GetUid())
+        return "root";
+    if (ct && cred.IsRootUser())
+        return std::to_string(NoUser);
+    return cred.User();
+}
+
+std::string TClient::ResolveGroup(const TCred &cred) const {
+    auto ct = ClientContainer->UserNsContainer();
+    if (ct && cred.GetGid() == ct->TaskCred.GetGid())
+        return "root";
+    if (ct && cred.IsRootGroup())
+        return std::to_string(NoGroup);
+    return cred.Group();
+}
+
 TPath TClient::ComposePath(const TPath &path) {
     return ClientContainer->RootPath.InnerPath(path);
 }
@@ -404,7 +453,9 @@ bool TClient::IsPortod(void) const {
 
 bool TClient::CanSetUidGid() const {
     /* loading capabilities by pid is racy, use container limits instead */
-    if (TaskCred.IsRootUser())
+    auto ct = ClientContainer->UserNsContainer();
+    auto root = ct ? ct->TaskCred.GetUid() : RootUser;
+    if (TaskCred.GetUid() == root)
         return ClientContainer->CapBound.HasSetUidGid();
     return ClientContainer->CapAmbient.HasSetUidGid();
 }

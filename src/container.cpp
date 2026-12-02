@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -2074,12 +2075,10 @@ TError TContainer::ApplyDynamicProperties(bool onRestore) {
         }
     }
 
-    if (TestClearPropDirty(EProperty::NET_LIMIT_SOFT)) {
-        if (Net) {
-            error = Net->UpdateNetLimitSoft(NetLimitSoftValue);
-            if (error)
-                return error;
-        }
+    if (Net && TestClearPropDirty(EProperty::NET_LIMIT_SOFT)) {
+        error = Net->UpdateNetLimitSoft(NetLimitSoftValue);
+        if (error)
+            return error;
     }
 
     if ((Controllers & CGROUP_NETCLS) && TestClearPropDirty(EProperty::NET_TOS)) {
@@ -2120,7 +2119,7 @@ TError TContainer::ApplyDynamicProperties(bool onRestore) {
         }
     }
 
-    if (TestClearPropsDirty(EProperty::DEVICE_CONF, EProperty::DEVICE_CONF_EXPLICIT)) {
+    if (TestClearPropsDirty(EProperty::DEVICE_CONF, EProperty::DEVICE_CONF_EXPLICIT, EProperty::ENABLE_FUSE)) {
         error = ApplyDeviceConf();
         if (error) {
             if (error != EError::Permission && error != EError::DeviceNotFound)
@@ -2184,7 +2183,7 @@ TDevices TContainer::EffectiveDevices(const TDevices &devices) const {
     auto base = DevicesExplicit && HasProp(EProperty::DEVICE_CONF) ? TDevices(RootContainer->Devices)
                                                                    : Parent->EffectiveDevices();
 
-    return base.Merge(devices);
+    return base.Merge(FuseDevices).Merge(devices);
 }
 
 TDevices TContainer::EffectiveDevices() const {
@@ -2205,6 +2204,12 @@ TError TContainer::SetControllers(uint64_t controllers) {
 }
 
 TError TContainer::SetDeviceConf(const TDevices &devices, bool merge) {
+    if (devices.NeedCgroup) {
+        auto error = EnableControllers(CGROUP_DEVICES);
+        if (error)
+            return error;
+    }
+
     if (!Parent->HostMode && !(devices <= Parent->EffectiveDevices()))
         return TError(EError::Permission, "Device is not permitted for parent container");
 
@@ -2217,8 +2222,37 @@ TError TContainer::SetDeviceConf(const TDevices &devices, bool merge) {
     }
 
     Devices = d;
-    CT->SetProp(EProperty::DEVICE_CONF);
+    SetProp(EProperty::DEVICE_CONF);
     return OK;
+}
+
+TError TContainer::EnableFuse(bool value, bool restore) {
+    TDevices devices;
+    if (value) {
+        if (!restore && !config().daemon().enable_fuse())
+            return TError(EError::NotSupported, "enable_fuse is disabled by daemon configuration");
+
+        auto error = devices.Parse("/dev/fuse rw", *CL);
+        if (error)
+            return error;
+        error = EnableControllers(CGROUP_DEVICES);
+        if (error)
+            return error;
+    }
+
+    FuseDevices = devices;
+    Fuse = value;
+    SetProp(EProperty::ENABLE_FUSE);
+    return OK;
+}
+
+bool TContainer::OwnsDev(const TFile &dev) const {
+    auto parent = Parent;
+    while (parent && !parent->WaitTask.Pid)
+        parent = parent->Parent;
+    auto inherited = TPath(parent ? fmt::format("/proc/{}/root/dev", parent->WaitTask.Pid) : "/dev").GetDev();
+    auto current = dev.ProcPath().GetDev();
+    return inherited && current && current != inherited;
 }
 
 TError TContainer::ApplyDeviceConf() {
@@ -2226,7 +2260,6 @@ TError TContainer::ApplyDeviceConf() {
         return OK;
 
     TDevices devices = EffectiveDevices();
-
     bool unrestricted = HostMode;
     if ((Controllers & CGROUP_DEVICES) && !unrestricted) {
         auto cg = CgroupDriver.GetContainerCgroup(*this, CgroupDriver.DevicesSubsystem.get());
@@ -2235,25 +2268,32 @@ TError TContainer::ApplyDeviceConf() {
             return error;
     }
 
-    /* We also setup devices during container mnt ns setup in task.cpp */
-    if (Task.Pid && !TPath(Root).IsRoot()) {
-        auto root = fmt::format("/proc/{}/root", Task.Pid);
-        auto error = devices.Makedev(root);
-        /* Ignore errors while recreating devices for recently died tasks */
-        if (error && error.Errno != ENOENT)
+    if (Task.Pid && NeedsMountNamespace()) {
+        TFile dev;
+        auto error = dev.OpenPath(fmt::format("/proc/{}/root/dev", Task.Pid));
+        if (error)
             return error;
 
-        auto newPaths = devices.AllowedPaths();
-        for (auto &path: DevicesPath) {
-            if (newPaths.find(path) != newPaths.end())
-                continue;
-
-            L_ACT("Remove {} device node {}", Slug, path);
-            auto error = (root / path).Unlink();
+        // TODO(ovov): remove this after migration to new dev scheme:
+        // if container has its own mountnamespace -- then it owns its /dev
+        if (OwnsDev(dev)) {
+            auto userns = UserNsContainer();
+            error = devices.Makedevs(dev, userns ? userns->TaskCred : TCred(RootUser, RootGroup));
+            /* Ignore errors while recreating devices for recently died tasks */
             if (error && error.Errno != ENOENT)
                 return error;
+
+            auto newPaths = devices.AllowedPaths();
+            for (const auto &path: DevicesPath) {
+                if (newPaths.count(path))
+                    continue;
+                L_ACT("Remove {} device node {}", Slug, path);
+                error = TDevice::Remove(dev, path);
+                if (error && error.Errno != ENOENT)
+                    return error;
+            }
+            DevicesPath = std::move(newPaths);
         }
-        DevicesPath = newPaths;
     }
 
     for (auto &child: Children) {
@@ -2264,7 +2304,6 @@ TError TContainer::ApplyDeviceConf() {
         if (error)
             return error;
     }
-
     return OK;
 }
 
@@ -2462,20 +2501,22 @@ void TContainer::DumpMount(runtime::TMountSpec &spec) const {
     spec.Clear();
     spec.set_cwd(GetCwd().ToString());
     spec.set_root(Root);
-    spec.set_host_root(RootPath.ToString());
     spec.set_root_ro(RootRo);
     spec.set_bind_porto_sock(AccessLevel != EAccessLevel::None);
-    spec.set_isolate_run(Root == "/" && OsMode && Isolate);
     spec.set_run_size(GetMemLimit() / 2);
     spec.set_systemd(OsMode && Isolate && (Controllers & CGROUP_SYSTEMD)
                          ? CgroupDriver.GetContainerCgroup(*this, CgroupDriver.SystemdSubsystem.get())->GetName()
                          : "");
 
-    const auto &cred = Parent->RootPath.IsRoot() ? CL->TaskCred : TCred(RootUser, RootGroup);
-    spec.set_bind_uid(cred.GetUid());
-    spec.set_bind_gid(cred.GetGid());
-    for (auto group: cred.Groups)
-        spec.add_bind_groups(group);
+    auto userns = UserNsContainer();
+    spec.set_bind_uid(RootUser);
+    spec.set_bind_gid(RootGroup);
+    if (!userns && Parent->RootPath.IsRoot()) {
+        spec.set_bind_uid(CL->TaskCred.GetUid());
+        spec.set_bind_gid(CL->TaskCred.GetGid());
+        for (auto group: CL->TaskCred.Groups)
+            spec.add_bind_groups(group);
+    }
     for (const auto &link: Symlink) {
         auto entry = spec.add_symlink();
         entry->set_path(link.first.ToString());
@@ -2487,9 +2528,18 @@ void TContainer::DumpMount(runtime::TMountSpec &spec) const {
     spec.set_cgroup2(CgroupDriver.UseCgroup2());
     spec.set_hugetlb(CgroupDriver.HugetlbSubsystem->Supported);
     spec.set_enable_tracefs(config().container().enable_tracefs());
-    spec.set_rw_net_cgroups(config().container().enable_rw_net_cgroups());
-    spec.set_dev_size(config().container().dev_size());
     spec.set_devpts_max(config().container().devpts_max());
+    spec.set_inside_userns(userns != nullptr);
+    spec.set_root_uid(userns ? userns->TaskCred.GetUid() : RootUser);
+    spec.set_root_gid(userns ? userns->TaskCred.GetGid() : RootGroup);
+    uint64_t controllers = Controllers;
+    for (auto ct = this; userns && ct != userns;) {
+        ct = ct->Parent.get();
+        controllers |= ct->Controllers & ~CGROUP_SYSTEMD;
+    }
+    if (!config().network().enable_netcls_classid())
+        controllers &= ~CGROUP_NETCLS;
+    spec.set_cgroup_controllers(controllers);
 }
 
 TError TContainer::PrepareBindMount(TBindMount bind, runtime::TMountSpec &spec) {
@@ -2504,8 +2554,8 @@ TError TContainer::PrepareBindMount(TBindMount bind, runtime::TMountSpec &spec) 
     auto dst = TVolume::ResolveOrigin(Parent->RootPath / Root / bind.Target);
     bind.ControlTarget = dst && !CL->CanControl(dst->Volume->VolumeOwner);
 
-    /* Allow suid inside by default. */
-    if (!(bind.Attr.Set & MOUNT_ATTR_NOSUID))
+    /* Inherited nosuid may be locked inside a user namespace. */
+    if (!spec.inside_userns() && !(bind.Attr.Set & MOUNT_ATTR_NOSUID))
         bind.Attr.Clr |= MOUNT_ATTR_NOSUID;
 
     /* This allows injecting suid binaries into host. */
@@ -2535,6 +2585,11 @@ TError TContainer::PrepareBindMount(TBindMount bind, runtime::TMountSpec &spec) 
     return OK;
 }
 
+bool TContainer::NeedsMountNamespace() const {
+    return UserNs || Isolate || (Level == 1 && !HostMode) || !BindMounts.empty() || !Hostname.empty() ||
+           !ResolvConf.empty() || !EtcHosts.empty() || Root != "/" || RootRo || Fuse;
+}
+
 TError TContainer::PrepareMounts(runtime::TTaskSpec &spec) {
     auto &mount = *spec.mutable_mount();
     DumpMount(mount);
@@ -2556,15 +2611,13 @@ TError TContainer::PrepareMounts(runtime::TTaskSpec &spec) {
     }
 
     // Create a mount namespace if we have to make any changes.
-    spec.set_new_mount_ns(Isolate || mount.isolate_run() || (Level == 1 && !HostMode) || mount.bind_size() ||
-                          !Hostname.empty() || !ResolvConf.empty() || !EtcHosts.empty() || Root != "/" || RootRo ||
-                          !mount.systemd().empty());
+    spec.set_new_mount_ns(NeedsMountNamespace());
     if (spec.new_mount_ns() && (HostMode || JobMode))
         return TError(EError::InvalidValue, "Cannot change mount-namespace in this virt_mode");
     return OK;
 }
 
-TError TContainer::OpenTaskNamespaces(TNamespaceFd &pidFd) const {
+TError TContainer::OpenTaskNamespaces(TPidFd &pidFd) const {
     auto target = this;
     while (target && !target->WaitTask.Pid)
         target = target->Parent.get();
@@ -2572,50 +2625,6 @@ TError TContainer::OpenTaskNamespaces(TNamespaceFd &pidFd) const {
         return OK;
 
     return pidFd.Open(target->WaitTask.Pid);
-}
-
-void TContainer::DumpTaskCredentials(runtime::TTaskSpec &spec) {
-    spec.set_uid(TaskCred.GetUid());
-    spec.set_gid(TaskCred.GetGid());
-    for (auto group: TaskCred.Groups)
-        spec.add_groups(group);
-    spec.set_login_uid(OsMode ? NoUser : OwnerCred.GetUid());
-    spec.set_cap_ambient(uint64_t(CapAmbient));
-    spec.set_cap_bound(uint64_t(CapBound));
-    spec.set_init_cap_bound(uint64_t(PortoInitCapabilities));
-    spec.set_umask(Umask);
-    spec.set_ulimit(GetUlimit().Format());
-    if (!SessionInfo.IsEmpty())
-        spec.set_session_info(SessionInfo.ToString());
-}
-
-void TContainer::DumpTaskCommand(runtime::TTaskSpec &spec) {
-    spec.set_meta(IsMeta());
-    spec.set_command(Command);
-    spec.set_command_argv(HasProp(EProperty::COMMAND_ARGV));
-    for (const auto &arg: CommandArgv)
-        spec.add_argv(arg);
-    for (auto ct = this; ct; ct = ct->Parent.get()) {
-        if (!ct->Seccomp.Empty()) {
-            ct->Seccomp.Dump(*spec.mutable_seccomp());
-            break;
-        }
-    }
-}
-
-void TContainer::DumpTaskDevices(runtime::TTaskSpec &spec) {
-    for (const auto &dev: EffectiveDevices().Devices) {
-        if (!dev.Allowed())
-            continue;
-        auto entry = spec.add_devices();
-        entry->set_path(dev.PathInside.ToString());
-        entry->set_node(dev.Node);
-        entry->set_mode(dev.Mode);
-        entry->set_uid(dev.Uid);
-        entry->set_gid(dev.Gid);
-        entry->set_wildcard(dev.Wildcard);
-        entry->set_may_mknod(dev.MayMknod);
-    }
 }
 
 TError TContainer::DumpTaskSysctl(runtime::TTaskSpec &spec) {
@@ -2640,10 +2649,6 @@ TError TContainer::DumpTaskSysctl(runtime::TTaskSpec &spec) {
         entry->set_key(value.first);
         entry->set_value(value.second);
     }
-    if (!(HasProp(EProperty::RESOLV_CONF) ? ResolvConf.empty() : Root == "/"))
-        spec.set_resolv_conf(ResolvConf.empty() ? RootContainer->ResolvConf : ResolvConf);
-    spec.set_etc_hosts(EtcHosts);
-    spec.set_hostname(Hostname);
     return OK;
 }
 
@@ -2655,6 +2660,7 @@ TError TContainer::DumpTaskScheduling(runtime::TTaskSpec &spec) {
     spec.set_sched_policy(SchedPolicy);
     spec.set_sched_priority(SchedPrio);
     spec.set_io_priority(IoPrio);
+
     if (SchedNoSmt) {
         TBitMap affinity;
         auto error = GetCpuAffinity(affinity);
@@ -2679,7 +2685,40 @@ TError TContainer::DumpTaskScheduling(runtime::TTaskSpec &spec) {
     return OK;
 }
 
-TError TContainer::PrepareTaskSpec(TTaskEnv &env) {
+TError TContainer::DelegateCgroups() const {
+    auto userns = UserNsContainer();
+    if (!userns || CgroupFs != ECgroupFs::Rw)
+        return OK;
+
+    for (const auto &cg: CgroupDriver.GetContainerCgroups(*this)) {
+        if (!(Controllers & cg->GetSubsystem()->Controllers))
+            continue;
+        if (cg->IsSubsystem(CGROUP_NETCLS))
+            continue;
+
+        TFile dir;
+        auto error = dir.OpenDirStrict(cg->Path());
+        if (error)
+            return error;
+        if (dir.FsType() != (cg->IsCgroup2() ? CGROUP2_SUPER_MAGIC : CGROUP_SUPER_MAGIC))
+            return TError("Not a cgroup directory: {}", dir.RealPath());
+        error = dir.Chown(userns->TaskCred);
+        if (error)
+            return error;
+
+        if (!cg->IsCgroup2())
+            continue;
+
+        for (const auto &name: {"cgroup.procs", "cgroup.threads"}) {
+            error = dir.ChownAt(name, userns->TaskCred);
+            if (error)
+                return error;
+        }
+    }
+    return OK;
+}
+
+TError TContainer::DumpTaskSpec(TTaskEnv &env) {
     Task.Pid = TaskVPid = WaitTask.Pid = SeizeTask.Pid = 0;
     env.Sock.SetDeadline(GetCurrentTimeMs() + config().container().start_timeout_ms());
     auto error = PrepareStreams(env);
@@ -2690,17 +2729,53 @@ TError TContainer::PrepareTaskSpec(TTaskEnv &env) {
     spec.set_name(Name);
     spec.set_id(Id);
     spec.set_isolate(Isolate);
+    spec.set_userns(UserNs);
     spec.set_operation_id(ReqId);
     spec.set_verbose(Verbose);
     spec.set_debug(Debug);
     spec.set_ptrace_protection(config().daemon().ptrace_protection());
     spec.set_autoconf_timeout(config().network().autoconf_timeout_s());
-    DumpTaskCredentials(spec);
-    DumpTaskCommand(spec);
-    DumpTaskDevices(spec);
+
+    spec.set_uid(TaskCred.GetUid());
+    spec.set_gid(TaskCred.GetGid());
+    for (auto group: TaskCred.Groups)
+        spec.add_groups(group);
+
+    spec.set_login_uid(OsMode ? NoUser : OwnerCred.GetUid());
+    spec.set_cap_ambient(uint64_t(CapAmbient));
+    spec.set_cap_bound(uint64_t(CapBound));
+    spec.set_init_cap_bound(uint64_t(PortoInitCapabilities));
+    spec.set_umask(Umask);
+    env.Ulimit = GetUlimit();
+    if (!SessionInfo.IsEmpty())
+        spec.set_session_info(SessionInfo.ToString());
+
+    spec.set_meta(IsMeta());
+    spec.set_command(Command);
+    spec.set_command_argv(HasProp(EProperty::COMMAND_ARGV));
+    for (const auto &arg: CommandArgv)
+        spec.add_argv(arg);
+
+    env.Devices = EffectiveDevices();
+
     error = DumpTaskSysctl(spec);
     if (error)
         return error;
+
+    for (auto ct = this; ct; ct = ct->Parent.get()) {
+        if (!ct->Seccomp.Empty()) {
+            ct->Seccomp.Dump(*spec.mutable_seccomp());
+            break;
+        }
+    }
+
+    if (!(HasProp(EProperty::RESOLV_CONF) ? ResolvConf.empty() : Root == "/"))
+        spec.set_resolv_conf(ResolvConf.empty() ? RootContainer->ResolvConf : ResolvConf);
+    if (!EtcHosts.empty())
+        spec.set_etc_hosts(EtcHosts);
+    if (!Hostname.empty())
+        spec.set_hostname(Hostname);
+
     return DumpTaskScheduling(spec);
 }
 
@@ -2887,11 +2962,14 @@ TError TContainer::OpenStreamLog(int stream, TFile &file, int flags) const {
         error = root.OpenHow(AT_FDCWD, RootPath, how);
         path = path.AbsolutePath(GetCwd());
     }
-    if (!error) {
-        TaskCred.Enter();
-        error = pin.OpenInRoot(root, path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
-        TaskCred.Leave();
-    }
+    if (error.Errno == ENOENT)
+        return TError(EError::InvalidData, "Stream data unavailable");
+    if (error)
+        return error;
+
+    TaskCred.Enter();
+    error = pin.OpenInRoot(root, path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    TaskCred.Leave();
     if (error.Errno == ENOENT)
         return TError(EError::InvalidData, "Stream data unavailable");
     if (error)
@@ -3002,14 +3080,46 @@ void TContainer::UpdateTaskSession() {
     SessionInfo = info;
 }
 
-TError TContainer::StartTask() {
-    TTaskEnv TaskEnv(WaitTask, Task, TaskVPid);
-    auto error = TNetwork::StartNetwork(*this, TaskEnv);
+TError TContainer::StartTask(TNetEnv &network, TPidFd &pidFd, TNamespaceFd &netFd) {
+    TTaskEnv env(WaitTask, Task, TaskVPid);
+    env.PidFd = std::move(pidFd);
+    env.NetFd = std::move(netFd);
+    auto error = PrepareTask(env);
     if (error)
         return error;
 
+    for (const auto &dev: network.Devices) {
+        if (dev.Autoconf)
+            env.Spec.add_autoconf(dev.Name);
+    }
+    if (env.NetFd) {
+        error = network.JoinNetwork(*this, env.NetFd);
+        if (error)
+            return error;
+    } else {
+        env.SetupNetwork = [this, &network](const TNamespaceFd &netFd) { return network.CreateNetwork(*this, netFd); };
+    }
+
+    UpdateTaskSession();
+    error = DumpTaskSpec(env);
+    if (error)
+        return error;
+    return env.SpawnTask();
+}
+
+TError TContainer::StartRuntime() {
     if (IsRoot())
-        return OK;
+        return TNetwork::StartHostNetwork(*this);
+
+    TNetEnv network;
+    auto error = network.Parse(*this);
+    if (error)
+        return error;
+
+    TNamespaceFd netFd;
+    error = network.SelectNamespace(*this, netFd);
+    if (error)
+        return error;
 
     /* After restart apply all set dynamic properties */
     memcpy(PropDirty, PropSet, sizeof(PropDirty));
@@ -3021,23 +3131,20 @@ TError TContainer::StartTask() {
     if (error)
         return error;
 
-    error = OpenTaskNamespaces(TaskEnv.PidFd);
+    TPidFd pidFd;
+    error = OpenTaskNamespaces(pidFd);
     if (error)
-        return error;
-
-    error = PrepareTask(TaskEnv);
+        goto out;
+    error = DelegateCgroups();
     if (error)
-        return error;
+        goto out;
 
-    /* Meta container without namespaces don't need task */
-    if (IsMeta() && !Isolate && NetInherit && !TaskEnv.Spec.new_mount_ns())
-        return OK;
+    if (IsMeta() && NetInherit && !NeedsMountNamespace())
+        error = network.JoinNetwork(*this, netFd);
+    else
+        error = StartTask(network, pidFd, netFd);
 
-    UpdateTaskSession();
-
-    error = PrepareTaskSpec(TaskEnv);
-    if (!error)
-        error = TaskEnv.SpawnTask();
+out:
     DevicesPath = EffectiveDevices().AllowedPaths();
 
     /* Always report OOM situation if any */
@@ -3107,6 +3214,26 @@ TError TContainer::StartParents() {
     return CL->LockContainer(current);
 }
 
+TError TContainer::ValidateUserNamespace() const {
+    if (UserNs && (HostMode || JobMode))
+        return TError(EError::InvalidValue, "userns=true incompatible with virt_mode");
+    auto userns = Parent ? Parent->UserNsContainer() : nullptr;
+    if (userns) {
+        if (UserNs)
+            return TError(EError::InvalidValue, "Nested userns=true is forbidden");
+        if ((!userns->TaskCred.IsRootUser() && TaskCred.IsRootUser()) ||
+            (!userns->TaskCred.IsRootGroup() &&
+             (TaskCred.IsRootGroup() ||
+              std::find(TaskCred.Groups.begin(), TaskCred.Groups.end(), RootGroup) != TaskCred.Groups.end())))
+            return TError(EError::Permission, "Host root credentials are not mapped inside userns");
+    }
+    if (UserNs && !Fuse && (TaskCred.IsRootUser() || TaskCred.IsRootGroup()))
+        return TError(EError::InvalidValue, "userns=true requires non-root user and group");
+    if (UserNs && !Isolate)
+        return TError(EError::InvalidValue, "userns=true requires isolate=true");
+    return OK;
+}
+
 TError TContainer::PrepareStart(bool respawn) {
     TError error;
 
@@ -3168,6 +3295,10 @@ TError TContainer::PrepareStart(bool respawn) {
     }
 
     (void)TaskCred.InitGroups(TaskCred.User());
+
+    error = ValidateUserNamespace();
+    if (error)
+        return error;
 
     SanitizeCapabilities();
 
@@ -3332,7 +3463,7 @@ TError TContainer::Start() {
 
     DowngradeActionLock();
 
-    error = StartTask();
+    error = StartRuntime();
 
     UpgradeActionLock();
 
@@ -3500,6 +3631,25 @@ TError TContainer::Kill(int sig) {
     return Task.Kill(sig);
 }
 
+static TError TerminateFuse(const TCgroup &cg) {
+    std::vector<std::unique_ptr<const TCgroup>> groups;
+    groups.emplace_back(cg.GetSubsystem()->Cgroup(cg.GetName(), false));
+    TError result;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        auto error = groups[i]->Children(groups);
+        if (error && error.Errno != ENOENT && !result)
+            result = error;
+    }
+
+    // Terminate the groups already found even if enumeration failed.
+    for (const auto &group: groups) {
+        auto error = group->KillAll(SIGKILL);
+        if (error && error.Errno != ENOENT && !result)
+            result = error;
+    }
+    return result;
+}
+
 TError TContainer::Terminate(uint64_t deadline) {
     TError error;
 
@@ -3508,6 +3658,10 @@ TError TContainer::Terminate(uint64_t deadline) {
 
     L_ACT("Terminate tasks in {}", Slug);
 
+    bool fuse = Fuse;
+    for (auto parent = Parent.get(); parent && !fuse; parent = parent->Parent.get())
+        fuse = parent->Fuse;
+
     if (!(Controllers & CGROUP_FREEZER) && !JobMode) {
         if (Task.Pid)
             return TError(EError::NotSupported, "Cannot terminate without freezer");
@@ -3515,7 +3669,7 @@ TError TContainer::Terminate(uint64_t deadline) {
     }
 
     auto cg = CgroupDriver.GetContainerCgroup(*this, CgroupDriver.FreezerSubsystem.get());
-    if (cg->IsEmpty())
+    if (!fuse && cg->IsEmpty())
         return OK;
 
     if (Task.Pid && deadline && !IsMeta()) {
@@ -3544,6 +3698,9 @@ TError TContainer::Terminate(uint64_t deadline) {
 
     if (JobMode)
         return WaitTask.KillPg(SIGKILL);
+
+    if (fuse)
+        return TerminateFuse(*cg);
 
     if (WaitTask.Pid && Isolate) {
         error = WaitTask.Kill(SIGKILL);
@@ -3815,19 +3972,20 @@ TError TContainer::MayRespawn() {
 
 TError TContainer::ScheduleRespawn() {
     TError error = MayRespawn();
-    if (!error) {
-        LogStateChange(EContainerState::Respawning);
-        State = EContainerState::Respawning;
-        if (Parent->State == EContainerState::Respawning) {
-            L_ACT("Respawn {} after respawning parent", Slug);
-        } else {
-            auto delay = std::max(50UL, RespawnDelay / 1000000);
-            L_ACT("Respawn {} after {} ms", Slug, delay);
-            TEvent e(EEventType::Respawn, shared_from_this());
-            EventQueue->Add(delay, e);
-        }
+    if (error)
+        return error;
+
+    LogStateChange(EContainerState::Respawning);
+    State = EContainerState::Respawning;
+    if (Parent->State == EContainerState::Respawning) {
+        L_ACT("Respawn {} after respawning parent", Slug);
+    } else {
+        auto delay = std::max(50UL, RespawnDelay / 1000000);
+        L_ACT("Respawn {} after {} ms", Slug, delay);
+        TEvent e(EEventType::Respawn, shared_from_this());
+        EventQueue->Add(delay, e);
     }
-    return error;
+    return OK;
 }
 
 TError TContainer::Respawn() {
@@ -3874,7 +4032,7 @@ TError TContainer::Respawn() {
 
     CL->LockedContainer->DowngradeActionLock();
 
-    error = StartTask();
+    error = StartRuntime();
 
     CL->LockedContainer->UpgradeActionLock();
 
@@ -4025,12 +4183,15 @@ TError TContainer::GetProperty(const std::string &origProperty, std::string &val
 
     CT = std::const_pointer_cast<TContainer>(shared_from_this());
     error = prop->CanGet();
-    if (!error) {
-        if (idx.length())
-            error = prop->GetIndexed(idx, value);
-        else
-            error = prop->Get(value);
+    if (error) {
+        CT = nullptr;
+        return error;
     }
+
+    if (idx.length())
+        error = prop->GetIndexed(idx, value);
+    else
+        error = prop->Get(value);
     CT = nullptr;
 
     return error;
@@ -4075,22 +4236,36 @@ TError TContainer::SetProperty(const std::string &origProperty, const std::strin
     CT = std::const_pointer_cast<TContainer>(shared_from_this());
 
     error = prop->CanSet();
-
-    if (!error && prop->RequireControllers)
-        error = EnableControllers(prop->RequireControllers);
-
-    std::string oldValue;
-    if (!error)
-        error = prop->Get(oldValue);
-
-    if (!error) {
-        if (idx.length())
-            error = prop->SetIndexed(idx, value);
-        else
-            error = prop->Set(value);
+    if (error) {
+        CT = nullptr;
+        return error;
     }
 
-    if (!error && HasResources()) {
+    if (prop->RequireControllers) {
+        error = EnableControllers(prop->RequireControllers);
+        if (error) {
+            CT = nullptr;
+            return error;
+        }
+    }
+
+    std::string oldValue;
+    error = prop->Get(oldValue);
+    if (error) {
+        CT = nullptr;
+        return error;
+    }
+
+    if (idx.length())
+        error = prop->SetIndexed(idx, value);
+    else
+        error = prop->Set(value);
+    if (error) {
+        CT = nullptr;
+        return error;
+    }
+
+    if (HasResources()) {
         error = ApplyDynamicProperties();
         if (error) {
             (void)prop->Set(oldValue);
@@ -4100,17 +4275,17 @@ TError TContainer::SetProperty(const std::string &origProperty, const std::strin
 
     CT = nullptr;
 
-    if (!error) {
-        auto it = std::find(EnabledExtraProperties.begin(), EnabledExtraProperties.end(), origProperty);
-        if (it != EnabledExtraProperties.end()) {
-            EnabledExtraProperties.erase(it);
-            if (EnabledExtraProperties.empty())
-                ClearProp(EProperty::EXTRA_PROPS);
-        }
+    if (error)
+        return error;
 
-        error = Save();
+    auto extra = std::find(EnabledExtraProperties.begin(), EnabledExtraProperties.end(), origProperty);
+    if (extra != EnabledExtraProperties.end()) {
+        EnabledExtraProperties.erase(extra);
+        if (EnabledExtraProperties.empty())
+            ClearProp(EProperty::EXTRA_PROPS);
     }
 
+    error = Save();
     return error;
 }
 
@@ -4145,13 +4320,17 @@ TError TContainer::Load(const rpc::TContainerSpec &spec, bool restoreOnError) {
         if (!prop->Has(spec))
             continue;
         error = prop->CanSet();
-        if (!error && prop->RequireControllers)
+        if (error)
+            break;
+
+        if (prop->RequireControllers) {
             error = EnableControllers(prop->RequireControllers);
-        if (!error) {
-            if (restoreOnError)
-                prop->Dump(oldSpec);
-            error = prop->Load(spec);
+            if (error)
+                break;
         }
+        if (restoreOnError)
+            prop->Dump(oldSpec);
+        error = prop->Load(spec);
         if (error)
             break;
     }
@@ -4161,19 +4340,25 @@ TError TContainer::Load(const rpc::TContainerSpec &spec, bool restoreOnError) {
     UnlockState();
     CT = nullptr;
 
-    if (!error && HasResources())
+    if (error)
+        goto apply_failed;
+
+    if (HasResources()) {
         error = ApplyDynamicProperties();
+        if (error)
+            goto apply_failed;
+    }
 
+    error = Save();
     if (error)
-        L_DBG("Cannot ApplyDynamicProperties {}", error);
+        goto save_failed;
+    return OK;
 
-    if (!error)
-        error = Save();
-
-    if (error)
-        L_DBG("Cannot Save {}", error);
-
-    if (error && restoreOnError) {
+apply_failed:
+    L_DBG("Cannot ApplyDynamicProperties {}", error);
+save_failed:
+    L_DBG("Cannot Save {}", error);
+    if (restoreOnError) {
         TError loadError = Load(oldSpec, false);
         if (loadError)
             L_DBG("Cannot Load oldspec {}", loadError);

@@ -9,7 +9,6 @@
 #include "container.hpp"
 #include "helpers.hpp"
 #include "property.hpp"
-#include "task.hpp"
 #include "util/crc32.hpp"
 #include "util/hgram.hpp"
 #include "util/log.hpp"
@@ -304,45 +303,19 @@ static inline std::unique_lock<std::mutex> LockNetLimitPrograms() {
     return std::unique_lock<std::mutex>(NetLimitProgramsMutex);
 }
 
-TError CheckPath(const std::string &name, int callerPid) {
-    TPath path("/var/run/netns/" + name);
-    if (path.Exists())
-        return OK;
-
-    if (!callerPid)
-        return TError(EError::InvalidValue, "net namespace not found: " + name);
-
-    TNamespaceFd curNs;
-
-    L_DBG("/proc/thread-self/ns/mnt");
-    TError error = curNs.Open("/proc/thread-self/ns/mnt");
-    if (error)
-        return TError(EError::InvalidValue, "net namespace not found for {} {} ", name, error);
-    // fallback, goto parents mount namespace and find it there
-    TNamespaceFd mntNs;
-    L_DBG("Open mnt namespace for {}", callerPid);
-    error = mntNs.Open(callerPid, "ns/mnt");
-    if (error)
-        return TError(EError::InvalidValue, "Can't open mount namespace for {} {}", callerPid, error);
-
-    error = mntNs.SetNs(CLONE_NEWNS);
-    if (error) {
-        error = TError(EError::InvalidValue, "Failed to SetNS(CLONE_NEWNS) for {} {}", callerPid, error);
-        goto back;
-    }
-
-    path = TPath("/run/netns/" + name);
-    if (!path.Exists())
-        error = TError(EError::InvalidValue, "net namespace not found in mnt namespace: " + name);
-
-back:
-    L_DBG("Return back");
-    curNs.SetNs(CLONE_NEWNS);
-    if (error) {
-        L_ERR("/run/netns/ doesn't exists");
+static TError OpenNamedNamespace(const std::string &name, TNamespaceFd &netns) {
+    auto error = netns.Open("/var/run/netns/" + name);
+    if (!error || !CL || !CL->ProcFd)
         return error;
-    }
-    return OK;
+
+    TFile root;
+    error = root.OpenAt(CL->ProcFd, "root", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (error)
+        return error;
+    error = netns.OpenInRoot(root, "/var/run/netns/" + name);
+    if (error.Errno == ENOENT)
+        return TError(EError::InvalidValue, "net namespace not found for client: " + name);
+    return error;
 }
 
 bool TNetClass::IsDisabled() {
@@ -685,20 +658,19 @@ void TNetwork::Unregister() {
     NetInode = 0;
 }
 
-TError TNetwork::New(TNamespaceFd &netns, std::shared_ptr<TNetwork> &net) {
-    TNamespaceFd curNs;
-    TError error;
-
-    error = curNs.Open("/proc/thread-self/ns/net");
+TError TNetwork::New(std::shared_ptr<TNetwork> &net) {
+    TNamespaceFd curNs, netns;
+    auto error = curNs.Open("/proc/thread-self/ns/net");
     if (error)
         return error;
 
     if (unshare(CLONE_NEWNET))
         return TError::System("unshare(CLONE_NEWNET)");
-
     error = netns.Open("/proc/thread-self/ns/net");
-    if (error)
+    if (error) {
+        PORTO_ASSERT(!curNs.SetNs(CLONE_NEWNET));
         return error;
+    }
 
     net = std::make_shared<TNetwork>();
 
@@ -720,61 +692,32 @@ TError TNetwork::New(TNamespaceFd &netns, std::shared_ptr<TNetwork> &net) {
     return error;
 }
 
-TError TNetwork::Open(const TPath &path, TNamespaceFd &netns, std::shared_ptr<TNetwork> &net, bool host) {
-    TNamespaceFd curNs;
-    TError error = curNs.Open("/proc/thread-self/ns/net");
-    if (error) {
-        return error;
-    }
-    L_NET("TNetwork::Open {}", path);
-    error = OpenWithParentNs(path, netns, net, curNs, host);
-    curNs.Close();
-    return error;
-}
-
-/*
-  The clue of the following function:
-  it opens /run/netns/cni-uuid in mount ns we entered it's available, but
-  then it tries to remember its self net ns, by opening /proc/thread-self/ns/net,
-  to enter into net ns of /run/netns/cni-uuid
-  it doesn't exists in mount ns, so need to exit from mount ns, or
-  gives current netns, to be able to exit
-*/
-TError TNetwork::OpenWithParentNs(const TPath &path, TNamespaceFd &netns, std::shared_ptr<TNetwork> &net,
-                                  TNamespaceFd &retns, bool host) {
-    TError error;
-    L_NET("TNetwork::OpenWithParentNs {}", path);
-    error = netns.Open(path);
-    if (error)
-        return error;
-
+TError TNetwork::Open(const TNamespaceFd &netns, std::shared_ptr<TNetwork> &net, bool host) {
     auto inode = netns.Inode();
-
     auto networks_lock = LockNetworks();
-
     auto it = NetworksIndex.find(inode);
     if (it != NetworksIndex.end()) {
         net = it->second;
         return OK;
     }
 
-    error = netns.SetNs(CLONE_NEWNET);
-    if (error) {
-        netns.Close();
+    TNamespaceFd curNs;
+    auto error = curNs.Open("/proc/thread-self/ns/net");
+    if (error)
         return error;
-    }
+    error = netns.SetNs(CLONE_NEWNET);
+    if (error)
+        return error;
 
     net = std::make_shared<TNetwork>(host);
 
     error = net->Nl->Connect();
-    if (error) {
-        netns.Close();
+    if (error)
         net = nullptr;
-    } else
+    else
         Register(net, inode);
 
-    TError error2 = retns.SetNs(CLONE_NEWNET);
-    PORTO_ASSERT(!error2);
+    PORTO_ASSERT(!curNs.SetNs(CLONE_NEWNET));
 
     return error;
 }
@@ -2785,58 +2728,22 @@ bool TNetwork::CheckForBpfProgramsUpdate() {
     return dirtyRx || dirtyTx;
 }
 
-TError TNetwork::StartNetwork(TContainer &ct, TTaskEnv &task) {
-    TNetEnv env;
-
-    env.CallerPid = CL->Pid;
-    TError error = env.Parse(ct);
-    if (error)
-        return error;
-
-    error = env.CheckIpLimit(!env.NetNsName.empty());
-    if (error)
-        return error;
-
-    error = env.OpenNetwork(ct);
-    if (error)
-        return error;
-
-    if (env.SaveIp)
-        env.FormatIp(ct.IpList);
-
-    for (auto &dev: env.Devices) {
-        if (dev.Autoconf)
-            task.Spec.add_autoconf(dev.Name);
-        if (dev.Type == "tap") {
-            auto lock = env.Net->LockNet();
-            error = env.CreateTap(dev);
-            if (error) {
-                for (auto &dev: env.Devices)
-                    if (dev.Type == "tap")
-                        (void)env.DestroyTap(dev);
-                return error;
-            }
-        }
-    }
-
+void TNetwork::AttachContainer(TContainer &ct, const std::shared_ptr<TNetwork> &net, bool ownsNetwork) {
     ct.LockStateWrite();
     auto net_state_lock = LockNetState();
 
+    PORTO_ASSERT(net);
     PORTO_ASSERT(!ct.Net);
-    ct.Net = env.Net;
-    ct.NetClass.OriginNet = env.Net;
+    ct.Net = net;
+    ct.NetClass.OriginNet = net;
 
-    if (env.NetIsolate)
-        env.Net->RootClass = &ct.NetClass;
+    if (ownsNetwork)
+        net->RootClass = &ct.NetClass;
 
-    if (ct.Net) {
-        ct.Net->NetUsers.push_back(&ct);
-    } else {
-        L_DBG("ct.Net is empty");
-    }
+    net->NetUsers.push_back(&ct);
 
-    if (ct.Controllers & CGROUP_NETCLS && ct.Net) {
-        ct.Net->InitStat(ct.NetClass);
+    if (ct.Controllers & CGROUP_NETCLS) {
+        net->InitStat(ct.NetClass);
         if (!TNetClass::IsDisabled())
             HostNetwork->RegisterClass(ct.NetClass);
     }
@@ -2844,14 +2751,132 @@ TError TNetwork::StartNetwork(TContainer &ct, TTaskEnv &task) {
     net_state_lock.unlock();
 
     ct.UnlockState();
+}
 
-    task.NetFd = std::move(env.NetNs);
+TError TNetwork::StartHostNetwork(TContainer &ct) {
+    TNamespaceFd netns;
+    std::shared_ptr<TNetwork> net;
+    auto error = netns.Open("/proc/thread-self/ns/net");
+    if (error)
+        return error;
+    error = Open(netns, net, true);
+    if (error)
+        return error;
 
-    if (ct.Controllers & CGROUP_NETCLS && ct.Net) {
-        error = ct.Net->SetupClasses(ct.NetClass);
+    net->NetName = "host";
+    HostNetwork = net;
+    auto lock = net->LockNet();
+    error = net->SyncDevicesLocked();
+    lock.unlock();
+    if (error) {
+        net->Destroy();
+        HostNetwork.reset();
+        return error;
+    }
+
+    AttachContainer(ct, net, false);
+
+    if (config().network().has_nat_first_ipv4())
+        net->NatBaseV4.Parse(AF_INET, config().network().nat_first_ipv4());
+    if (config().network().has_nat_first_ipv6())
+        net->NatBaseV6.Parse(AF_INET6, config().network().nat_first_ipv6());
+    if (config().network().has_nat_count())
+        net->NatBitmap.Resize(config().network().nat_count());
+
+    error = SockDiag.Connect();
+    if (error)
+        return TError("Cannot connect sock diag: {}", error);
+
+    NetThread = std::thread(&TNetwork::NetWatchdog);
+    if (L3StatWatchdogPeriod > 0)
+        L3StatThread = std::thread(&TNetwork::L3StatWatchdog);
+
+    if (ct.Controllers & CGROUP_NETCLS) {
+        error = net->SetupClasses(ct.NetClass);
         if (error)
             return error;
     }
+    if (ct.TestClearPropDirty(EProperty::NET_LIMIT_SOFT))
+        return net->UpdateNetLimitSoft(ct.NetLimitSoftValue);
+    return OK;
+}
+
+TError TNetEnv::OpenNetwork(const TNamespaceFd &netFd) {
+    auto error = CheckIpLimit(!NetNsName.empty());
+    if (error)
+        return error;
+    if (!netFd)
+        return TError("Missing or unexpected network namespace for {}", Name);
+    return TNetwork::Open(netFd, Net);
+}
+
+TError TNetEnv::CreateNetwork(TContainer &ct, const TNamespaceFd &netFd) {
+    if (!NetIsolate)
+        return TError("Missing or unexpected network namespace for {}", Name);
+
+    auto error = OpenNetwork(netFd);
+    if (error)
+        return error;
+
+    Statistics->NetworksCreated++;
+    {
+        auto lock = Net->LockNet();
+        Net->NetName = Name;
+        error = Net->SetupAddrLabel();
+        if (error)
+            goto fail;
+        error = SetupInterfaces(netFd);
+        if (error)
+            goto fail;
+        error = ApplySysctl(netFd);
+        if (error)
+            goto fail;
+        error = RunNetworkIfUpScript(ct, netFd);
+        if (error)
+            goto fail;
+    }
+    return AttachNetwork(ct, netFd);
+
+fail:
+    /* SetupInterfaces may fail after moving an IPoIB child into this namespace. */
+    Net->ManagedNamespace = true;
+    Net->Destroy();
+    return error;
+}
+
+TError TNetEnv::JoinNetwork(TContainer &ct, const TNamespaceFd &netFd) {
+    auto error = OpenNetwork(netFd);
+    if (error)
+        return error;
+    return AttachNetwork(ct, netFd);
+}
+
+TError TNetEnv::AttachNetwork(TContainer &ct, const TNamespaceFd &netFd) {
+    if (SaveIp)
+        FormatIp(ct.IpList);
+
+    TNetwork::AttachContainer(ct, Net, NetIsolate);
+
+    if (!NetNsName.empty()) {
+        if (Net->NetName.empty())
+            Net->NetName = NetNsName;
+        auto lock = Net->LockNet();
+        auto error = ApplySysctl(netFd);
+        if (error)
+            return error;
+    }
+
+    auto error = SetupTapDevices();
+    if (error)
+        return error;
+
+    if (ct.Controllers & CGROUP_NETCLS) {
+        error = Net->SetupClasses(ct.NetClass);
+        if (error)
+            return error;
+    }
+    if (ct.TestClearPropDirty(EProperty::NET_LIMIT_SOFT))
+        return Net->UpdateNetLimitSoft(ct.NetLimitSoftValue);
 
     return OK;
 }
@@ -2925,8 +2950,9 @@ void TNetwork::StopNetwork(TContainer &ct) {
         lock.unlock();
         NetThreadCv.notify_all();
         L3ThreadCv.notify_all();
-        NetThread.join();
-        if (L3StatWatchdogPeriod > 0)
+        if (NetThread.joinable())
+            NetThread.join();
+        if (L3StatThread.joinable())
             L3StatThread.join();
         SockDiag.Disconnect();
     }
@@ -2964,17 +2990,19 @@ TError TNetwork::RestoreNetwork(TContainer &ct) {
     if (ct.NetInherit) {
         net = ct.Parent->Net;
     } else if (ct.WaitTask.Pid) {
-        error = TNetwork::Open("/proc/" + std::to_string(ct.WaitTask.Pid) + "/ns/net", netNs, net);
+        auto error = netNs.Open(fmt::format("/proc/{}/ns/net", ct.WaitTask.Pid));
         if (error) {
             if (error.Errno == ENOENT)
                 return OK;
             return error;
         }
+        error = TNetwork::Open(netNs, net);
+        if (error)
+            return error;
     } else {
         /* FIXME kludge for restoring dead container, add dead network for that */
         L("Cannot restore network. Task is dead. Create fake netns.");
-        TNamespaceFd netns;
-        error = TNetwork::New(netns, net);
+        error = TNetwork::New(net);
         if (error)
             return error;
     }
@@ -3278,9 +3306,10 @@ TError TNetEnv::ParseNet(const TMultiTuple &net_settings, TMultiTuple &netXVlanS
             std::string name = StringTrim(settings[1]);
             if (name.find("..") != std::string::npos)
                 return TError(EError::Permission, "'..' not allowed in net namespace path");
-            error = CheckPath(name, CallerPid);
+            TNamespaceFd netns;
+            error = OpenNamedNamespace(name, netns);
             if (error)
-                return error;
+                return TError(EError::InvalidValue, error.Errno, error.Text);
 
             L3Only = false;
             NetNsName = name;
@@ -3570,7 +3599,7 @@ TError TNetEnv::ParseGw(const TMultiTuple &gw_settings) {
     return OK;
 }
 
-TError TNetEnv::ConfigureL3(TNetDeviceConfig &dev) {
+TError TNetEnv::ConfigureL3(TNetDeviceConfig &dev, const TNamespaceFd &netFd) {
     auto lock = HostNetwork->LockNet();
     dev.PeerName = HostNetwork->NewDeviceName("L3-");
     auto parentNl = HostNetwork->GetNl();
@@ -3597,7 +3626,7 @@ TError TNetEnv::ConfigureL3(TNetDeviceConfig &dev) {
           dev.PeerName, dev.Mtu, TNetwork::DeviceGroupName(dev.Group), dev.Master, ipStr, dev.Gate4.Format(),
           dev.GateMtu4, dev.Gate6.Format(), dev.GateMtu6);
 
-    error = peer.AddVeth(dev.Name, "", dev.Mtu, VirtualDeviceGroup, NetNs.GetFd());
+    error = peer.AddVeth(dev.Name, "", dev.Mtu, VirtualDeviceGroup, netFd.GetFd());
     if (error)
         return error;
 
@@ -3757,7 +3786,7 @@ TError TNetEnv::DestroyTap(TNetDeviceConfig &tap) {
     return error;
 }
 
-TError TNetEnv::SetupInterfaces() {
+TError TNetEnv::SetupInterfaces(const TNamespaceFd &netFd) {
     PORTO_LOCKED(Net->NetMutex);
 
     auto target_nl = Net->GetNl();
@@ -3769,7 +3798,7 @@ TError TNetEnv::SetupInterfaces() {
             auto source_nl = ParentNet->GetNl();
 
             TNlLink link(source_nl, dev.Name);
-            error = link.ChangeNs(dev.Name, NetNs.GetFd());
+            error = link.ChangeNs(dev.Name, netFd.GetFd());
             if (error)
                 return error;
         } else if (dev.Type == "ipvlan") {
@@ -3783,7 +3812,7 @@ TError TNetEnv::SetupInterfaces() {
             if (error)
                 return error;
 
-            error = link.ChangeNs(dev.Name, NetNs.GetFd());
+            error = link.ChangeNs(dev.Name, netFd.GetFd());
             if (error) {
                 (void)link.Remove();
                 return error;
@@ -3817,7 +3846,7 @@ TError TNetEnv::SetupInterfaces() {
                 return error;
             }
 
-            error = link.ChangeNs(dev.Name, NetNs.GetFd());
+            error = link.ChangeNs(dev.Name, netFd.GetFd());
             if (error) {
                 (void)link.Remove();
                 return error;
@@ -3833,7 +3862,7 @@ TError TNetEnv::SetupInterfaces() {
             if (error)
                 return error;
 
-            error = link.ChangeNs(dev.Name, NetNs.GetFd());
+            error = link.ChangeNs(dev.Name, netFd.GetFd());
             if (error) {
                 (void)link.Remove();
                 return error;
@@ -3844,7 +3873,7 @@ TError TNetEnv::SetupInterfaces() {
 
             TNlLink peer(source_nl, ParentNet->NewDeviceName("portove-"));
 
-            error = peer.AddVeth(dev.Name, dev.Mac, dev.Mtu, VirtualDeviceGroup, NetNs.GetFd());
+            error = peer.AddVeth(dev.Name, dev.Mac, dev.Mtu, VirtualDeviceGroup, netFd.GetFd());
             if (error)
                 return error;
 
@@ -3863,7 +3892,7 @@ TError TNetEnv::SetupInterfaces() {
 
     for (auto &dev: Devices) {
         if (dev.Type == "L3") {
-            error = ConfigureL3(dev);
+            error = ConfigureL3(dev, netFd);
             if (error)
                 return error;
         } else if (dev.Type == "ipip6") {
@@ -3966,7 +3995,7 @@ TError TNetEnv::SetupInterfaces() {
     return OK;
 }
 
-TError TNetEnv::ApplySysctl() {
+TError TNetEnv::ApplySysctl(const TNamespaceFd &netFd) {
     TNamespaceFd curNs;
     TError error;
 
@@ -3974,7 +4003,7 @@ TError TNetEnv::ApplySysctl() {
     if (error)
         return error;
 
-    error = NetNs.SetNs(CLONE_NEWNET);
+    error = netFd.SetNs(CLONE_NEWNET);
     if (error)
         return error;
 
@@ -4078,7 +4107,7 @@ err:
     return error;
 }
 
-TError TNetEnv::RunNetworkIfUpScript(TContainer &ct) {
+TError TNetEnv::RunNetworkIfUpScript(TContainer &ct, const TNamespaceFd &netFd) {
     if (config().network().network_ifup_script().empty()) {
         return OK;
     }
@@ -4103,7 +4132,7 @@ TError TNetEnv::RunNetworkIfUpScript(TContainer &ct) {
         }
     }
 
-    env.emplace_back("PORTO_NETNS_FD=/proc/" + std::to_string(GetPid()) + "/fd/" + std::to_string(NetNs.GetFd()));
+    env.emplace_back("PORTO_NETNS_FD=/proc/" + std::to_string(GetPid()) + "/fd/" + std::to_string(netFd.GetFd()));
     // Return error if helper script exits with non-zero exit code.
     // Client should receive an error creating slot container and may try to re-create the container.
     // No silent misconfiguration will happen.
@@ -4123,6 +4152,8 @@ TError TNetEnv::Parse(TContainer &ct) {
     error = ParseNet(ct.NetProp, ct.NetXVlanSettings, ct.NetPropertiesSettings);
     if (error)
         return error;
+    if (ct.UserNs && !NetIsolate && !NetInherit)
+        return TError(EError::InvalidValue, "userns=true requires a new network namespace");
 
     error = ParseIp(ct.IpList);
     if (error)
@@ -4145,129 +4176,54 @@ TError TNetEnv::Parse(TContainer &ct) {
     return OK;
 }
 
-TError TNetEnv::Open(TContainer &ct) {
-    if (ct.Task.Pid)
-        return TNetwork::Open("/proc/" + std::to_string(ct.Task.Pid) + "/ns/net", NetNs, Net);
+static bool NetworkIsStarting(EContainerState state) {
+    return state == EContainerState::Starting || state == EContainerState::Respawning;
+}
+
+static TError OpenContainerNetNamespace(const TContainer &ct, TNamespaceFd &netns) {
+    if (NetworkIsStarting(ct.State))
+        return TError(EError::InvalidState, "Network of container {} is not ready", ct.Name);
+    if (ct.WaitTask.Pid)
+        return netns.Open(ct.WaitTask.Pid, "ns/net");
     if (ct.Net == HostNetwork)
-        return TNetwork::Open("/proc/thread-self/ns/net", NetNs, Net);
+        return netns.Open("/proc/thread-self/ns/net");
     return TError(EError::InvalidValue, "Cannot open network of container {}", ct.Name);
 }
 
-TError TNetEnv::OpenNetwork(TContainer &ct) {
-    TError error;
-
+TError TNetEnv::SelectNamespace(TContainer &ct, TNamespaceFd &netns) {
     /* Share L3 network with same config and ip */
-    if (config().network().l3_migration_hack() && NetIsolate && L3Only && ct.IpList.size()) {
+    if (config().network().l3_migration_hack() && !ct.InsideUserNs() && NetIsolate && L3Only && ct.IpList.size()) {
         auto lock = LockContainers();
         for (auto &it: Containers) {
             auto c = it.second;
-            if (c->Net && c->Task.Pid && c->NetProp == ct.NetProp && c->IpList == ct.IpList) {
+            if (c->Net && c->WaitTask.Pid && !NetworkIsStarting(c->State) && !c->InsideUserNs() &&
+                c->NetProp == ct.NetProp && c->IpList == ct.IpList) {
                 lock.unlock();
                 L_NET("Share network {}", c->Name);
-                return Open(*c);
+                return OpenContainerNetNamespace(*c, netns);
             }
         }
-    }
-
-    if (!Parent) {
-        error = TNetwork::Open("/proc/thread-self/ns/net", NetNs, Net, true);
-        if (error)
-            return error;
-
-        Net->NetName = "host";
-        HostNetwork = Net;
-
-        auto lock = Net->LockNet();
-        error = Net->SyncDevicesLocked();
-        lock.unlock();
-
-        if (error)
-            return error;
-
-        if (config().network().has_nat_first_ipv4())
-            Net->NatBaseV4.Parse(AF_INET, config().network().nat_first_ipv4());
-        if (config().network().has_nat_first_ipv6())
-            Net->NatBaseV6.Parse(AF_INET6, config().network().nat_first_ipv6());
-        if (config().network().has_nat_count())
-            Net->NatBitmap.Resize(config().network().nat_count());
-
-        auto error = SockDiag.Connect();
-        if (error)
-            return TError("Cannot connect sock diag: {}", error);
-
-        NetThread = std::thread(&TNetwork::NetWatchdog);
-        if (L3StatWatchdogPeriod > 0)
-            L3StatThread = std::thread(&TNetwork::L3StatWatchdog);
-
-        return OK;
     }
 
     if (NetInherit) {
         auto p = Parent.get();
-        while (p->Parent && !p->Task.Pid && p->Net == p->Parent->Net)
+        while (p->Parent && !p->WaitTask.Pid && p->Net == p->Parent->Net)
             p = p->Parent.get();
-        return Open(*p);
+        return OpenContainerNetNamespace(*p, netns);
     }
 
-    if (NetIsolate) {
-        error = TNetwork::New(NetNs, Net);
-        if (error)
-            return error;
-
-        auto lock = Net->LockNet();
-
-        Net->NetName = Name;
-
-        error = Net->SetupAddrLabel();
-        if (!error)
-            error = SetupInterfaces();
-        if (!error)
-            error = ApplySysctl();
-        if (!error)
-            error = RunNetworkIfUpScript(ct);
-
-        if (error) {
-            /* SetupInterfaces may fail after moving an IPoIB child into this namespace. */
-            Net->ManagedNamespace = true;
-            lock.unlock();
-            Net->Destroy();
-            return error;
-        }
-
+    if (NetIsolate)
         return OK;
-    }
+    if (!NetNsName.empty())
+        return OpenNamedNamespace(NetNsName, netns);
 
-    if (NetNsName != "") {
-        error = InitNetwork();
-        if (error) {
-            return TError(error, "Failed to open network in mnt ns NetNsName:{} NetNs:{} Net:{}", NetNsName,
-                          NetNs.GetFd(), Net);
-        }
-
-        if (Net) {
-            if (Net->NetName.empty())
-                Net->NetName = NetNsName;
-
-            auto lock = Net->LockNet();
-
-            error = ApplySysctl();
-            if (error) {
-                lock.unlock();
-                Net->Destroy();
-                return error;
-            }
-        }
-
-        return OK;
-    }
-
-    if (NetCtName != "") {
+    if (!NetCtName.empty()) {
         if (!CL)
             return TError("No client for net container");
 
         std::shared_ptr<TContainer> target;
         auto lock = LockContainers();
-        error = CL->ResolveContainer(NetCtName, target);
+        auto error = CL->ResolveContainer(NetCtName, target);
         if (error)
             return error;
 
@@ -4275,59 +4231,22 @@ TError TNetEnv::OpenNetwork(TContainer &ct) {
         if (error)
             return TError(error, "net container {}", NetCtName);
 
-        return Open(*target);
+        return OpenContainerNetNamespace(*target, netns);
     }
 
     return TError("Unknown network configuration");
 }
 
-TError TNetEnv::InitNetwork() {
-    TError error = TNetwork::Open("/var/run/netns/" + NetNsName, NetNs, Net);
-    if (!error) {
-        return OK;
+TError TNetEnv::SetupTapDevices() {
+    for (auto &dev: Devices) {
+        if (dev.Type != "tap")
+            continue;
+        auto lock = Net->LockNet();
+        auto error = CreateTap(dev);
+        if (error)
+            return error;
     }
-    L_DBG("Failed to open network ns NetNsName:{} NetNs:{} Net:{} error: {}", NetNsName, NetNs.GetFd(), Net, error);
-    // fallback to parent
-    if (!CallerPid) {
-        L_ERR("No pid in Task, unable to open netns in caller");
-        return error;
-    }
-    TNamespaceFd curNs;
-    pid_t selfPid = GetPid();
-    L_DBG("Open pidfd for self");
-    error = curNs.Open(selfPid);
-    if (error) {
-        return TError(error, "Failed to open self pid");
-    }
-
-    TNamespaceFd mntNs;
-    L_DBG("Open pidfd for {}", CallerPid);
-    error = mntNs.Open(CallerPid);
-    if (error) {
-        return TError(error, "Failed to open fd {}", CallerPid);
-    }
-    error = mntNs.SetNs(CLONE_NEWNS | CLONE_NEWNET);
-    if (error)
-        return TError(error, "Failed to setns {}", Parent->Task.Pid);
-
-    TPath path("/run/netns/" + NetNsName);
-
-    if (!path.Exists())
-        error = TError(EError::InvalidValue, "even in mnt ns net namespace not found: " + NetNsName);
-
-    if (error)
-        goto err;
-
-    error = TNetwork::OpenWithParentNs("/run/netns/" + NetNsName, NetNs, Net, curNs);
-
-    if (error)
-        L_ERR("Failed to open network ns NetNsName:{} NetNs:{} Net:{} error: {}", NetNsName, NetNs.GetFd(), Net, error);
-
-err:
-    L_DBG("return back");
-    TError error2 = curNs.SetNs(CLONE_NEWNS | CLONE_NEWNET);
-    PORTO_ASSERT(!error2);
-    return error;
+    return OK;
 }
 
 extern TNetLimitSoft NetLimitSoft;

@@ -31,7 +31,8 @@ ExpectEq(root['hugetlb_usage'], '0')
 
 ExpectEq(root['memory_limit'], str(int(total) - 2097152))
 
-a = conn.Run('a', command="fallocate -l 2m /dev/hugepages/dummy", wait=1)
+a = conn.Run('a', command="fallocate -l 2m /dev/hugepages/dummy",
+             bind="/dev/hugepages /dev/hugepages", wait=1)
 
 ExpectEq(a['state'], 'dead')
 ExpectEq(a['exit_code'], '0')
@@ -59,7 +60,8 @@ os.unlink('/dev/hugepages/dummy')
 ExpectEq(root['hugetlb_limit'], '2097152')
 ExpectEq(root['hugetlb_usage'], '0')
 
-a = conn.Run('a', command="fallocate -l 2m /dev/hugepages/dummy", wait=1, hugetlb_limit=1)
+a = conn.Run('a', command="fallocate -l 2m /dev/hugepages/dummy",
+             bind="/dev/hugepages /dev/hugepages", wait=1, hugetlb_limit=1)
 
 ExpectEq(a['state'], 'dead')
 ExpectNe(a['exit_code'], '0')
@@ -72,7 +74,8 @@ ExpectEq(root['hugetlb_usage'], '0')
 
 a.Destroy()
 
-a = conn.Run('a', command="fallocate -l 2m /dev/hugepages/dummy", wait=1, hugetlb_limit=2097152)
+a = conn.Run('a', command="fallocate -l 2m /dev/hugepages/dummy",
+             bind="/dev/hugepages /dev/hugepages", wait=1, hugetlb_limit=2097152)
 
 ExpectEq(a['state'], 'dead')
 ExpectEq(a['exit_code'], '0')

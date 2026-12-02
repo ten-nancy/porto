@@ -1,5 +1,7 @@
 #include "util/cred.hpp"
 
+#include <climits>
+
 #include "common.hpp"
 #include "config.hpp"
 #include "util/log.hpp"
@@ -308,6 +310,29 @@ TError TCred::Apply() const {
         return TError::System("prctl(PR_SET_KEEPCAPS, 0)");
 
     return OK;
+}
+
+static std::string GetMapping(unsigned id) {
+    auto mapping = fmt::format("0 {} 1\n", id);
+    if (id > 1)
+        mapping += fmt::format("1 1 {}\n", id - 1);
+    if (id < UINT_MAX - 1)
+        mapping += fmt::format("{} {} {}\n", id + 1, id + 1, UINT_MAX - id - 1);
+    return mapping;
+}
+
+TError TCred::SetupMapping(const TFile &procFd) const {
+    // TODO(ovov): uncomment this
+    // if (Uid == RootUser || Uid == NoUser || Gid == RootGroup || Gid == NoGroup)
+    //     return TError(EError::InvalidValue, "User namespace requires non-root user and group");
+
+    auto error = procFd.WriteAllAt("uid_map", GetMapping(Uid));
+    if (error)
+        return error;
+    error = procFd.WriteAllAt("setgroups", "allow");
+    if (error)
+        return error;
+    return procFd.WriteAllAt("gid_map", GetMapping(Gid));
 }
 
 void InitPortoGroups() {

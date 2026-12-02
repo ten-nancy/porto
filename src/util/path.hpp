@@ -176,6 +176,7 @@ public:
     }
 
     TError ChownRecursive(uid_t uid, gid_t gid) const;
+    TError ChownRecursiveRootFiles(const TCred &cred) const;
 
     TError Chmod(const int mode) const;
     TError ReadLink(TPath &value) const;

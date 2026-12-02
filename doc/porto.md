@@ -407,7 +407,7 @@ Porto provides API for label lookup, atomic compare-and-set, atomic increment an
     Subset of **capabilities\_allowed** allowed to be set as ambient.
     In container with chroot they are equal.
 
-* **devices** - access to devices, syntax: \<device\> \[r\]\[w\]\[m\]\[-\]\[?\] \[path\] \[mode\] \[user\] \[group\]|preset \<preset\>;...
+* **devices** - access to devices, syntax: \<device\> \[r\]\[w\]\[m\]\[-\]\[?\] \[path\] \[mode\] \[user\] \[group\];...
 
     "device" - device path in host (/dev/null)
     "rwm-?" - read, write, mknod, no-access, optional
@@ -434,18 +434,6 @@ Porto provides API for label lookup, atomic compare-and-set, atomic increment an
     Container inherits perissmions from parent and cannot surpass them,
     thus any additional permissions must be granted for first-level container.
     Configuration could be changes in runtime.
-
-    Device preset should be defined in portod.conf:
-    ```
-    container {
-        device_preset {
-            preset: "<preset>"
-            device: "<device> [rwm]..."
-            device: ...
-        }
-        ...
-    }
-    ```
 
     Access to devices for all containers could be also granted in portod.conf:
     ```

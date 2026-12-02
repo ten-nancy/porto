@@ -835,8 +835,7 @@ public:
         return ss.str();
     }
 
-    static TError BuildOverlay(TVolume &volume, std::string lower) {
-        TFile upperFd, workFd, cowFd;
+    static TError PrepareUpper(TVolume &volume, TFile &upperFd, TFile &workFd) {
         auto error = volume.StorageFd.MkdirAt("upper", 0755);
         if (error) {
             if (error.Errno != EEXIST)
@@ -868,7 +867,43 @@ public:
         if (error)
             return error;
 
-        error = volume.MakeShares(upperFd, false);
+        return volume.MakeShares(upperFd, false);
+    }
+
+    static TError MountOverlay(TVolume &volume, const std::vector<std::string> &options) {
+        unsigned long flags = MS_NODEV | MS_NOSUID;
+        if (volume.IsReadOnly && volume.IdmapCred.IsUnknown())
+            flags |= MS_RDONLY;
+
+        auto error = TPath("/proc/thread-self/fd").Chdir();
+        if (error)
+            return error;
+
+        /* not fsconfig(2): its values are limited to 256 bytes, lowerdir with many layers is longer */
+        error = volume.InternalPath.Mount("overlay", "overlay", flags, options);
+        (void)TPath("/").Chdir();
+
+        if (error && error.Errno == EINVAL && volume.Layers.size() >= 500)
+            return TError(EError::InvalidValue, "Too many layers, kernel limits is 499 plus 1 for upper");
+        return error;
+    }
+
+    static TError IdmapOverlay(TVolume &volume) {
+        if (volume.IdmapCred.IsUnknown())
+            return OK;
+
+        L_ACT("Idmap overlay {} root files to {}", volume.InternalPath, volume.IdmapCred.ToString());
+        auto error = volume.InternalPath.ChownRecursiveRootFiles(volume.IdmapCred);
+        if (error)
+            return TError(error, "Cannot idmap overlay");
+        if (volume.IsReadOnly)
+            return volume.InternalPath.Mount("", "", MS_REMOUNT | MS_RDONLY | MS_NODEV | MS_NOSUID, {});
+        return OK;
+    }
+
+    static TError BuildOverlay(TVolume &volume, std::string lower) {
+        TFile upperFd, workFd, cowFd;
+        auto error = PrepareUpper(volume, upperFd, workFd);
         if (error)
             return error;
 
@@ -892,20 +927,13 @@ public:
         if (volume.Ephemeral())
             options.push_back("volatile");
 
-        error = TPath("/proc/thread-self/fd").Chdir();
+        /* Changing lower-file ownership only needs metadata copy-up. */
+        if (!volume.IdmapCred.IsUnknown())
+            options.push_back("metacopy=on");
+
+        error = MountOverlay(volume, options);
         if (error)
             return error;
-
-        /* not fsconfig(2): its values are limited to 256 bytes, lowerdir with many layers is longer */
-        error = volume.InternalPath.Mount("overlay", "overlay",
-                                          MS_NODEV | MS_NOSUID | (volume.IsReadOnly ? MS_RDONLY : 0), options);
-        (void)TPath("/").Chdir();
-
-        if (error) {
-            if (error.Errno == EINVAL && volume.Layers.size() >= 500)
-                return TError(EError::InvalidValue, "Too many layers, kernel limits is 499 plus 1 for upper");
-            return error;
-        }
 
         if (volume.HaveQuota()) {
             TProjectQuota quota(volume.StoragePath);
@@ -916,7 +944,7 @@ public:
             if (error)
                 return error;
         }
-        return OK;
+        return IdmapOverlay(volume);
     }
 
     TError Build() override {
@@ -1874,11 +1902,18 @@ TError TVolume::Configure(const TPath &target_root) {
             return TError(EError::InvalidValue, "Cannot copy layers to read-only volume");
     }
 
-    for (auto &share: Spec->shares())
+    for (auto &share: Spec->shares()) {
+        /* Upper shares are hardlinks: idmap would also chown their sources. */
+        if (!share.cow() && !IdmapCred.IsUnknown())
+            return TError(EError::InvalidValue, "Idmap requires copy-on-write shares");
         NeedCow |= share.cow();
+    }
 
     if (NeedCow && BackendType != "overlay" && BackendType != "squash")
         return TError(EError::InvalidValue, "Backend {} does not support copy-on-write shares", BackendType);
+
+    if (!IdmapContainer.empty() && BackendType != "overlay")
+        return TError(EError::InvalidValue, "Backend {} does not support idmap", BackendType);
 
     /* Verify guarantees */
     if (SpaceGuarantee && !SupportsSpaceGuarantee())
@@ -3116,6 +3151,9 @@ void TVolume::DumpDescription(TVolumeLink *link, const TPath &path, rpc::TVolume
         ret[V_LAYERS] = MergeEscapeStrings(layers, ';');
     }
 
+    if (!IdmapContainer.empty())
+        ret[V_IDMAP] = CL->RelativeName(IdmapContainer);
+
     ret[V_PLACE] = Place.ToString();
 
     if (DeviceName.size())
@@ -3216,6 +3254,8 @@ TError TVolume::Save(bool locked) {
     node.Set(V_READ_ONLY, BoolToString(IsReadOnly));
     node.Set(V_IMAGE, Image);
     node.Set(V_LAYERS, MergeEscapeStrings(Layers, ';'));
+    if (!IdmapContainer.empty())
+        node.Set(V_IDMAP, IdmapContainer);
     node.Set(V_SPACE_LIMIT, std::to_string(SpaceLimit));
     node.Set(V_SPACE_GUARANTEE, std::to_string(SpaceGuarantee));
     node.Set(V_INODE_LIMIT, std::to_string(InodeLimit));
@@ -3400,6 +3440,7 @@ std::vector<TVolumeProperty> VolumeProperties = {
     {V_CONTAINERS, "container [target] [ro] [!];... - initial links (default - self)", false},
     {V_IMAGE, "[<registry>/][<repository>/]<name>[:<tag>][@<digest>] - docker image", false},
     {V_LAYERS, "top-layer;...;bottom-layer - overlayfs layers", false},
+    {V_IDMAP, "container - chown root files to its userns cred, overlay only (optional)", false},
     {V_PLACE, "place for layers and default storage (optional)", false},
     {V_DEVICE_NAME, "name of backend disk device (ro)", true},
     {V_SPACE_LIMIT, "disk space limit (dynamic, default zero - unlimited)", false},
@@ -3415,6 +3456,20 @@ std::vector<TVolumeProperty> VolumeProperties = {
 
 std::vector<std::string> AuxPlacesPaths;
 std::vector<std::string> InsecureUserPaths;
+
+TError TVolume::ResolveIdmap(const std::string &name) {
+    std::shared_ptr<TContainer> ct;
+    auto error = CL->WriteContainer(name, ct, true);
+    if (error)
+        return TError(error, "Volume idmap");
+
+    IdmapContainer = ct->Name;
+    auto userns = ct->UserNsContainer();
+    if (userns)
+        IdmapCred = userns->TaskCred;
+    CL->ReleaseContainer();
+    return OK;
+}
 
 TError TVolume::Create(const rpc::TVolumeSpec &spec, std::shared_ptr<TVolume> &volume) {
     TError error;
@@ -3449,17 +3504,7 @@ TError TVolume::Create(const rpc::TVolumeSpec &spec, std::shared_ptr<TVolume> &v
     } else
         target_root = CL->ClientContainer->RootPath;
 
-    if (spec.has_owner_container()) {
-        error = CL->WriteContainer(spec.owner_container(), owner, true);
-    } else {
-        owner = CL->ClientContainer;
-        error = CL->LockContainer(owner);
-    }
-    if (error)
-        return error;
-
     volume = std::make_shared<TVolume>();
-    volume->Id = std::to_string(NextId++);
     volume->Spec = &spec;
 
     /* Default user:group */
@@ -3470,6 +3515,22 @@ TError TVolume::Create(const rpc::TVolumeSpec &spec, std::shared_ptr<TVolume> &v
     error = volume->Load(spec);
     if (error)
         return error;
+
+    if (spec.has_idmap()) {
+        error = volume->ResolveIdmap(spec.idmap());
+        if (error)
+            return error;
+    }
+
+    if (spec.has_owner_container()) {
+        error = CL->WriteContainer(spec.owner_container(), owner, true);
+    } else {
+        owner = CL->ClientContainer;
+        error = CL->LockContainer(owner);
+    }
+    if (error)
+        return error;
+    volume->Id = std::to_string(NextId++);
 
     auto max_vol = config().volumes().max_total();
     if (CL->IsSuperUser())
@@ -3956,6 +4017,8 @@ TError TVolume::ParseConfig(const TStringMap &cfg, rpc::TVolumeSpec &spec) {
         } else if (key == V_LAYERS) {
             for (auto &l: SplitEscapedString(val, ';'))
                 spec.add_layers(l);
+        } else if (key == V_IDMAP) {
+            spec.set_idmap(val);
         } else if (key == V_SPACE_LIMIT) {
             uint64_t v;
             error = StringToSize(val, v);
@@ -4053,6 +4116,9 @@ TError TVolume::Load(const rpc::TVolumeSpec &spec, bool full) {
     for (auto &l: spec.layers())
         Layers.push_back(l);
 
+    if (spec.has_idmap())
+        IdmapContainer = spec.idmap();
+
     if (spec.has_space()) {
         SpaceLimit = spec.space().limit();
         SpaceGuarantee = spec.space().guarantee();
@@ -4134,6 +4200,9 @@ void TVolume::Dump(rpc::TVolumeSpec &spec, bool full) {
             path = CL->ComposePath(path);
         spec.add_layers(path.ToString());
     }
+
+    if (!IdmapContainer.empty())
+        spec.set_idmap(CL->RelativeName(IdmapContainer));
 
     for (auto &link: Links) {
         auto l = spec.add_links();

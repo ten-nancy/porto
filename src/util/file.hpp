@@ -29,6 +29,12 @@ public:
     ~TFile() {
         Close();
     }
+    TFile &operator=(TFile &&other) {
+        Close();
+        SetFd = other.Fd;
+        other.SetFd = -1;
+        return *this;
+    }
     explicit operator bool() const {
         return Fd >= 0;
     }
@@ -47,7 +53,11 @@ public:
     TError CreateNew(const TPath &path, int mode);
     TError CreateTrunc(const TPath &path, int mode);
     void Close(void);
-    void Swap(TFile &other);
+    void Swap(TFile &other) {
+        int tmp = Fd;
+        SetFd = other.Fd;
+        other.SetFd = tmp;
+    }
     void Set(int fd) {
         Close();
         SetFd = fd;
@@ -73,6 +83,12 @@ public:
     TError OpenDirAt(const TFile &dir, const TPath &path);
     TError OpenDirStrictAt(const TFile &dir, const TPath &path);
     TError OpenAtMount(const TFile &mount, const TFile &file, int flags);
+    struct TDirectoryOptions {
+        mode_t Mode;
+        const TCred &Owner;
+        uint64_t Resolve;
+    };
+    TError CreateDirAllAt(const TFile &dir, const TPath &path, const TDirectoryOptions &options);
     TError CreateDirAllAt(const TFile &dir, const TPath &path, int mode, const TCred &cred);
     TError MknodAt(const TPath &path, int mode, int dev) const;
     TError MkfileAt(const TPath &path, int mode) const;

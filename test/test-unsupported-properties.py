@@ -22,18 +22,7 @@ def test_spec(conn, name):
         ExpectEq(ct[name], False)
 
 
-def test_fuse_mode(conn):
-    with CreateContainer(conn, 'test-unsupported-fuse-mode') as ct:
-        ct['virt_mode'] = 'os'
-        ExpectException(ct.SetProperty, porto.exceptions.NotSupported, 'virt_mode', 'fuse')
-        ExpectException(ct.LoadSpec, porto.exceptions.NotSupported,
-                        rpc_pb2.TContainerSpec(virt_mode='fuse'))
-        ExpectEq(ct['virt_mode'], 'os')
-
-
 if __name__ == '__main__':
     conn = porto.Connection(timeout=30)
-    for name in ('userns', 'unshare_on_exec', 'enable_fuse'):
-        test_property(conn, name)
-        test_spec(conn, name)
-    test_fuse_mode(conn)
+    test_property(conn, 'unshare_on_exec')
+    test_spec(conn, 'unshare_on_exec')

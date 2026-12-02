@@ -2,6 +2,7 @@
 
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "util/cred.hpp"
@@ -23,7 +24,8 @@ struct TBindMount {
     bool ControlSource = false;
     bool ControlTarget = false;
 
-    TError Mount(const TCred &cred, const TPath &target_root) const;
+    TError OpenSource(const TCred &cred, TMountFd &source) const;
+    TError Mount(TMountFd &source, const TCred &cred, const TPath &target_root) const;
 
     static TError Parse(const std::string &str, std::vector<TBindMount> &binds);
     static std::string Format(const std::vector<TBindMount> &binds);
@@ -42,15 +44,11 @@ public:
     TCred BindCred;
     TPath Cwd;
     TPath Root; /* path in ParentNs.Mnt */
-    TFile RootFd;
-    TFile ProcFd;
-    TFile ProcSysFd;
+    TMountFd ProcMask;
     bool RootRo;
-    TPath HostRoot;
     std::vector<TBindMount> BindMounts;
     std::map<TPath, TPath> Symlink;
     bool BindPortoSock;
-    bool IsolateRun;
     uint64_t RunSize;
     std::string Systemd;
 
@@ -59,22 +57,31 @@ public:
     bool Cgroup2 = false;
     bool Hugetlb = false;
     bool EnableTracefs = false;
-    bool RwNetCgroups = false;
-    uint64_t DevSize = 0;
     uint64_t DevPtsMax = 0;
+    bool InsideUserNs = false;
+    uint64_t CgroupControllers = 0;
+
+    TMountFd DevMount;
+    TMountFd SysMount;
+    TMountFd ProcMount;
 
     TNamespaceFd HostNs;
     TNamespaceFd ContainerNs;
 
-    TError SetupRoot();
-    TError MountRun();
-    TError RemountRun();
-    TError ProtectProc();
-    TError MountTraceFs();
-    TError MountSystemd();
-    TError MountCgroups();
+    static TError MakeProcSys(TMountFd &procFd, TMountFd &sysFd, bool writableSys);
+    TError OpenRoot(TMountFd &rootFd);
+    TError CleanRoot(const TMountFd &rootFd);
+    TError MountDev(const TFile &rootFd, TMountFd &devFd);
+    TError MountRun(const TFile &rootFd, const TFile &devFd, TMountFd &portoSock);
+    TError MountProcSys(const TFile &rootFd, TMountFd &procFd, TMountFd &sysFd);
+    TError MountTraceFs(const TFile &sysFd, TMountFd &traceFd);
+    TError ProtectProc(const TFile &rootFd, const TFile &procFd);
+    TError MountCgroupRoot(const TFile &sysFd, TMountFd &rootFd);
+    TError MountSystemd(const TFile &sysFd);
+    TError MountCgroups(const TFile &sysFd);
 
     void Load(const runtime::TMountSpec &spec);
+    TError OpenBindSources(std::vector<std::pair<const TBindMount *, TMountFd>> &sources) const;
     TError Setup();
 
     TError Enter(pid_t pid);

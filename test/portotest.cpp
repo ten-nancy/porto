@@ -1,19 +1,19 @@
-#include <iostream>
 #include <csignal>
+#include <iostream>
 
 #include "config.hpp"
-#include "version.hpp"
+#include "netlink.hpp"
 #include "signal.hpp"
-#include "unix.hpp"
 #include "string.hpp"
 #include "test.hpp"
-#include "netlink.hpp"
+#include "unix.hpp"
+#include "version.hpp"
 
 using std::string;
 
 extern "C" {
-#include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 }
 
 static int Selftest(int argc, char *argv[]) {
@@ -40,7 +40,8 @@ static int Stresstest(int argc, char *argv[]) {
 
 static void Usage() {
     std::cout << "usage: " << program_invocation_short_name << " [--except] <selftest>..." << std::endl;
-    std::cout << "       " << program_invocation_short_name << " stress [threads] [iterations] [kill=on/off]" << std::endl;
+    std::cout << "       " << program_invocation_short_name << " stress [threads] [iterations] [kill=on/off]"
+              << std::endl;
 }
 
 static int TestConnectivity() {

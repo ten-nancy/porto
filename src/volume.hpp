@@ -41,6 +41,7 @@ constexpr const char *V_READ_ONLY = "read_only";
 constexpr const char *V_FILESYSTEM_TYPE = "fs_type";
 constexpr const char *V_IMAGE = "image";
 constexpr const char *V_LAYERS = "layers";
+constexpr const char *V_IDMAP = "idmap";
 
 constexpr const char *V_SPACE_LIMIT = "space_limit";
 constexpr const char *V_INODE_LIMIT = "inode_limit";
@@ -105,6 +106,7 @@ public:
 
 class TVolume: public std::enable_shared_from_this<TVolume>, public TNonCopyable {
     TError OpenBackend();
+    TError ResolveIdmap(const std::string &name);
     void CacheQuotaFile();
 
     TError MountLink(std::shared_ptr<TVolumeLink> link);
@@ -143,6 +145,8 @@ public:
 
     std::string Image;
     std::vector<std::string> Layers;
+    std::string IdmapContainer; /* absolute container name */
+    TCred IdmapCred;            /* userns root credentials, during build */
     std::list<std::shared_ptr<TVolumeLink>> Links;
 
     uint64_t SpaceLimit = 0;

@@ -346,11 +346,16 @@ def test_redirect_client(conn, cleanup):
     ct['command'] = 'echo owner'
     ct['stdout_path'] = '/dev/fd/{}'.format(original.fileno())
     watch = WatchOpens('/proc/self/fd/{}'.format(replacement.fileno()), cleanup)
-    subprocess.check_call([sys.executable, '-c',
-        "import os, porto, sys; os.dup2(int(sys.argv[1]), int(sys.argv[2])); "
-        "\ntry: porto.Connection().Start('test-redirect-client')"
-        "\nexcept porto.exceptions.Permission: pass"
-        "\nelse: raise AssertionError('different redirect accepted')",
+    subprocess.check_call([sys.executable, '-c', '''
+import os, porto, sys
+os.dup2(int(sys.argv[1]), int(sys.argv[2]))
+try:
+    porto.Connection().Start('test-redirect-client')
+except porto.exceptions.Permission:
+    pass
+else:
+    raise AssertionError('different redirect accepted')
+''',
         str(replacement.fileno()), str(original.fileno())],
         pass_fds=(replacement.fileno(), original.fileno()))
     ExpectEq(select.select([watch], [], [], 0)[0], [])
@@ -565,17 +570,22 @@ def test_terminal_bidirectional_io(conn, cleanup):
     cleanup.callback(os.close, master)
     cleanup.callback(os.close, slave)
     tty.setraw(slave)
-    for path in ('/dev/fd/{}'.format(slave), os.ttyname(slave)):
+    slave_dev = os.ttyname(slave)
+
+    for path in ('/dev/fd/{}'.format(slave), '/dev/slave'):
         for target in ('stdin_path', 'stderr_path'):
             if target == 'stderr_path':
                 os.write(master, b'input\n')
-            with contextlib.ExitStack() as case:
-                ct = case.enter_context(RunContainer(
+            with contextlib.ExitStack() as es:
+                ct = es.enter_context(RunContainer(
                     conn, 'test-terminal-bidirectional', isolate=False,
                     command={
                         'stdin_path': "sh -c 'printf output >&0'",
                         'stderr_path': "sh -c 'read -r value <&2 && test \"$value\" = input'",
-                    }[target], **{target: path}, wait=10))
+                    }[target],
+                    **{target: path},
+                    bind=f'{slave_dev} /dev/slave rw,dev',
+                    wait=10))
                 ExpectEq(ct['exit_code'], '0')
                 if target == 'stdin_path':
                     ExpectEq(select.select([master], [], [], 10)[0], [master])
@@ -592,12 +602,14 @@ def test_distinct_terminals(conn, cleanup):
         masters.append(master)
         slaves.append(slave)
 
-    for paths in ([os.ttyname(slave) for slave in slaves],
+    for paths in (['/dev/slave{}'.format(index) for index in range(3)],
                   ['/dev/fd/{}'.format(slave) for slave in slaves]):
         os.write(masters[0], b'input\n')
         with RunContainer(
                 conn, 'test-distinct-terminals', isolate=False,
                 stdin_path=paths[0], stdout_path=paths[1], stderr_path=paths[2],
+                bind='; '.join('{} /dev/slave{} rw,dev'.format(os.ttyname(slave), index)
+                               for index, slave in enumerate(slaves)),
                 command="sh -ec 'read -r value; printf \"%s\" \"$value\"; printf error >&2'", wait=10) as ct:
             ExpectEq(ct['exit_code'], '0')
             ExpectEq(select.select([masters[1]], [], [], 10)[0], [masters[1]])
@@ -621,9 +633,10 @@ def test_terminal_owned_by_another_session(conn, cleanup):
     ExpectEq(select.select([owner.stdout], [], [], 10)[0], [owner.stdout])
     ExpectEq(owner.stdout.readline(), 'ready\n')
 
-    for path in (os.ttyname(slave), '/dev/fd/{}'.format(slave)):
+    for path in ('/dev/slave', '/dev/fd/{}'.format(slave)):
         with RunContainer(
                 conn, 'test-owned-terminal', isolate=False, stdin_path=path,
+                bind='{} /dev/slave rw,dev'.format(os.ttyname(slave)),
                 command="sh -c 'printf output >&0'", wait=10) as ct:
             ExpectEq(ct['exit_code'], '0')
             ExpectEq(select.select([master], [], [], 10)[0], [master])
@@ -900,7 +913,7 @@ def test_stream_root_private_parent(conn, cleanup):
 
 
 def test_stream_device_access(conn, cleanup):
-    directory = cleanup.enter_context(tempfile.TemporaryDirectory(dir='/dev'))
+    directory = cleanup.enter_context(tempfile.TemporaryDirectory())
     os.chown(directory, alice_uid, alice_gid)
     os.mkdir(os.path.join(directory, 'logs'))
     os.chown(os.path.join(directory, 'logs'), alice_uid, alice_gid)

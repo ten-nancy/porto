@@ -117,23 +117,26 @@ def test_nesting(cleanup, tmpdir):
 
 
 def test_nesting_fuse(cleanup, tmpdir):
-    os.makedirs(os.path.join(tmpdir, "foo/bar/baz"))
-    os.makedirs(os.path.join(tmpdir, "foo/bar/qux"))
-    os.makedirs(os.path.join(tmpdir, "foo/bar/kek"))
+    alice = {'user': 'porto-alice', 'group': 'porto-alice'}
+    # These roots must be writable by root inside Alice's user namespace.
+    for root in ["foo/bar", "foo/bar/baz", "foo/bar/qux", "foo/bar/kek"]:
+        path = os.path.join(tmpdir, root)
+        os.makedirs(path)
+        os.chown(path, alice_uid, alice_gid)
 
     foo = cleanup.enter_context(runc(conn, "foo", root=os.path.join(tmpdir, "foo"), devices="/dev/tty0 rw; /dev/fuse rw"))
     ExpectDevice(foo, TTY0, "rw")
     ExpectDevice(foo, FUSE, "rw")
 
-    bar = cleanup.enter_context(runc(conn, "foo/bar", root="/bar", devices="/dev/fuse rw", devices_explicit=False))
+    bar = cleanup.enter_context(runc(conn, "foo/bar", root="/bar", enable_fuse="true", **alice, net='none'))
     ExpectDevice(bar, TTY0, "rw")
     ExpectDevice(bar, FUSE, "rw")
 
-    baz = cleanup.enter_context(runc(conn, "foo/bar/baz", root="/baz", devices="/dev/tty0 rw"))
+    baz = cleanup.enter_context(runc(conn, "foo/bar/baz", root="/baz", devices="/dev/tty0 rw", **alice))
     ExpectDevice(baz, TTY0, "rw")
     ExpectDevice(baz, FUSE, "-")
 
-    qux = cleanup.enter_context(runc(conn, "foo/bar/qux", root="/qux"))
+    qux = cleanup.enter_context(runc(conn, "foo/bar/qux", root="/qux", enable_fuse="true", **alice))
     ExpectDevice(qux, TTY0, "rw")
     ExpectDevice(qux, FUSE, "rw")
 
@@ -142,7 +145,7 @@ def test_nesting_fuse(cleanup, tmpdir):
         ExpectDevice(ct, FUSE, "rw")
     ExpectDevice(baz, FUSE, "-")
 
-    kek = cleanup.enter_context(runc(conn, "foo/bar/kek", root="/kek"))
+    kek = cleanup.enter_context(runc(conn, "foo/bar/kek", root="/kek", **alice))
     ExpectDevice(kek, TTY0, "rw")
     ExpectDevice(kek, TTY1, "rw")
 

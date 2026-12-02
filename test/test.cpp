@@ -1,26 +1,27 @@
-#include <sstream>
+#include "test.hpp"
+
 #include <csignal>
 #include <iomanip>
+#include <sstream>
 #include <unordered_map>
 
-#include "test.hpp"
 #include "config.hpp"
-#include "util/string.hpp"
-#include "util/netlink.hpp"
 #include "util/cred.hpp"
+#include "util/netlink.hpp"
+#include "util/string.hpp"
 #include "util/unix.hpp"
 
 using std::string;
 using std::vector;
 
 extern "C" {
-#include <unistd.h>
 #include <grp.h>
-#include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 #define _FILE_OFFSET_BITS 64
-#include <sys/time.h>
 #include <sys/resource.h>
+#include <sys/time.h>
 }
 
 namespace test {
@@ -72,11 +73,7 @@ int Pgrep(const std::string &name) {
 
 string GetRlimit(const std::string &pid, const std::string &type, const bool soft) {
     const std::unordered_map<std::string, enum __rlimit_resource> resources = {
-        {"nproc", RLIMIT_NPROC},
-        {"nofile", RLIMIT_NOFILE},
-        {"data", RLIMIT_DATA},
-        {"memlock", RLIMIT_MEMLOCK}
-    };
+        {"nproc", RLIMIT_NPROC}, {"nofile", RLIMIT_NOFILE}, {"data", RLIMIT_DATA}, {"memlock", RLIMIT_MEMLOCK}};
 
     struct rlimit limit;
     ExpectEq(prlimit(stoi(pid), resources.at(type), nullptr, &limit), 0);
@@ -172,13 +169,13 @@ std::map<std::string, std::string> GetCgroups(const std::string &pid) {
     TError error = TPath("/proc/" + pid + "/cgroup").ReadLines(lines);
     ExpectOk(error);
 
-    for (auto l : lines) {
+    for (auto l: lines) {
         auto tokens = SplitString(l, ':', 3);
         if (tokens.size() > 2) {
             if (tokens[1].empty())
                 cgmap["cgroup2"] = tokens[2];
             else
-                for (auto s : SplitString(tokens[1], ','))
+                for (auto s: SplitString(tokens[1], ','))
                     cgmap[s] = tokens[2];
         }
     }
@@ -191,22 +188,22 @@ std::string GetStatusLine(const std::string &pid, const std::string &prefix) {
     if (TPath("/proc/" + pid + "/status").ReadLines(st))
         return "";
 
-    for (auto &s : st)
+    for (auto &s: st)
         if (s.substr(0, prefix.length()) == prefix)
             return s;
 
     return "";
 }
 
-//FIXME ugly and racy
+// FIXME ugly and racy
 std::string GetState(const std::string &pid) {
     std::stringstream ss(GetStatusLine(pid, "State:"));
 
     std::string name, state, desc;
 
-    ss>> name;
-    ss>> state;
-    ss>> desc;
+    ss >> name;
+    ss >> state;
+    ss >> desc;
 
     if (name != "State:") {
         if (kill(stoi(pid), 0))
@@ -313,9 +310,9 @@ int GetVmRss(const std::string &pid) {
 
     std::string name, size, unit;
 
-    ss>> name;
-    ss>> size;
-    ss>> unit;
+    ss >> name;
+    ss >> size;
+    ss >> unit;
 
     if (name != "VmRSS:")
         Fail("PARSING ERROR");
@@ -330,7 +327,7 @@ int WordCount(const std::string &path, const std::string &word) {
     TError error = TPath(path).ReadLines(lines, 1 << 30);
     ExpectOk(error);
 
-    for (auto s : lines) {
+    for (auto s: lines) {
         if (s.find(word) != std::string::npos)
             nr++;
     }
@@ -399,7 +396,7 @@ void BootstrapCommand(const std::string &cmd, const TPath &path, bool remove) {
     vector<string> lines;
     ExpectOk(Popen("ldd " + cmd, lines));
 
-    for (auto &line : lines) {
+    for (auto &line: lines) {
         auto tokens = SplitString(line, ' ');
         TError error;
 
@@ -419,8 +416,7 @@ void BootstrapCommand(const std::string &cmd, const TPath &path, bool remove) {
             continue;
         }
 
-        if (StringStartsWith(from.ToString(), "linux-vdso") ||
-            StringMatch(from.ToString(), "ld-linux")) {
+        if (StringStartsWith(from.ToString(), "linux-vdso") || StringMatch(from.ToString(), "ld-linux")) {
             continue;
         }
 
@@ -462,12 +458,10 @@ static int CountUniqueCgroupFds(const std::vector<std::string> &fdPaths) {
 
 void PrintFds(const std::string &path, struct dirent **lst, int nr) {
     for (int i = 0; i < nr; i++) {
-        if (lst[i]->d_name == string(".") ||
-            lst[i]->d_name == string("..")) {
+        if (lst[i]->d_name == string(".") || lst[i]->d_name == string("..")) {
             Say() << "[" << i << "] " << lst[i]->d_name << std::endl;
         } else {
-            Say() << "[" << i << "] " << lst[i]->d_name
-                << " -> " << ReadLink(path + "/" + lst[i]->d_name) << std::endl;
+            Say() << "[" << i << "] " << lst[i]->d_name << " -> " << ReadLink(path + "/" + lst[i]->d_name) << std::endl;
         }
     }
 }
@@ -522,8 +516,7 @@ void TestDaemon(Porto::Connection &api) {
     int nr = scandir(path.c_str(), &lst, NULL, alphasort);
     std::vector<std::string> fdPaths;
     for (int i = 0; i < nr; i++) {
-        if (lst[i]->d_name == string(".") ||
-            lst[i]->d_name == string(".."))
+        if (lst[i]->d_name == string(".") || lst[i]->d_name == string(".."))
             continue;
 
         fdPaths.push_back(ReadLink(path + "/" + lst[i]->d_name));
@@ -564,8 +557,7 @@ void TestDaemon(Porto::Connection &api) {
     appFds = 11;
     nr = scandir(path.c_str(), &lst, NULL, alphasort);
     for (int i = 0; i < nr; i++) {
-        if (lst[i]->d_name == string(".") ||
-            lst[i]->d_name == string(".."))
+        if (lst[i]->d_name == string(".") || lst[i]->d_name == string(".."))
             continue;
 
         fdPaths.push_back(ReadLink(path + "/" + lst[i]->d_name));
@@ -576,7 +568,7 @@ void TestDaemon(Porto::Connection &api) {
 
     sssFds = CountSssFds(fdPaths);
 
-    nr = scandir(path.c_str(), &lst, NULL, alphasort) - 2; // exclude ’.’ and ’..’
+    nr = scandir(path.c_str(), &lst, NULL, alphasort) - 2;  // exclude ’.’ and ’..’
     PrintFds(path, lst, nr);
     ExpectLessEq(nr, appFds + sssFds + ctestFd);
     ExpectLessEq(appFds, nr);
@@ -588,7 +580,7 @@ void TestDaemon(Porto::Connection &api) {
 
     Say() << "Check portod queue size" << std::endl;
     ExpectApiSuccess(api.GetData("/", "porto_stat[queued_events]", v));
-    Expect(v != std::to_string(0)); // RotateLogs
+    Expect(v != std::to_string(0));  // RotateLogs
 
     // TODO: check rtnl classes
 }
@@ -599,7 +591,7 @@ static bool HaveMaxRss() {
     if (error)
         return false;
 
-    for (auto line : lines) {
+    for (auto line: lines) {
         auto tokens = SplitString(line, ' ');
         if (tokens.size() != 2)
             continue;
@@ -613,15 +605,15 @@ static bool HaveMaxRss() {
 static bool IsCfqActive() {
     std::vector<std::string> items;
     (void)TPath("/sys/block").ReadDirectory(items);
-    for (auto d : items) {
-        if ( (d.find(std::string("loop")) != std::string::npos) || (d.find(std::string("ram")) != std::string::npos) )
+    for (auto d: items) {
+        if ((d.find(std::string("loop")) != std::string::npos) || (d.find(std::string("ram")) != std::string::npos))
             continue;
         std::string data;
 
         TError error = TPath("/sys/block/" + d + "/queue/scheduler").ReadAll(data);
         ExpectOk(error);
         bool cfqEnabled = false;
-        for (auto t : SplitString(data, ' ')) {
+        for (auto t: SplitString(data, ' ')) {
             if (t == std::string("[cfq]"))
                 cfqEnabled = true;
         }
@@ -639,37 +631,32 @@ bool KernelSupports(const KernelFeature &feature) {
 }
 
 void InitKernelFeatures() {
-    kernel_features[static_cast<int>(KernelFeature::CFS_RESERVE)] =
-        HaveCgKnob("cpu", "cpu.cfs_reserve_us");
-    kernel_features[static_cast<int>(KernelFeature::CFS_BANDWIDTH)] =
-        HaveCgKnob("cpu", "cpu.cfs_period_us");
-    kernel_features[static_cast<int>(KernelFeature::CFS_GROUPSCHED)] =
-        HaveCgKnob("cpu", "cpu.shares");
-    kernel_features[static_cast<int>(KernelFeature::FSIO)] =
-        HaveCgKnob("memory", "memory.fs_bps_limit");
-    kernel_features[static_cast<int>(KernelFeature::LOW_LIMIT)] =
-        HaveCgKnob("memory", "memory.low_limit_in_bytes");
+    kernel_features[static_cast<int>(KernelFeature::CFS_RESERVE)] = HaveCgKnob("cpu", "cpu.cfs_reserve_us");
+    kernel_features[static_cast<int>(KernelFeature::CFS_BANDWIDTH)] = HaveCgKnob("cpu", "cpu.cfs_period_us");
+    kernel_features[static_cast<int>(KernelFeature::CFS_GROUPSCHED)] = HaveCgKnob("cpu", "cpu.shares");
+    kernel_features[static_cast<int>(KernelFeature::FSIO)] = HaveCgKnob("memory", "memory.fs_bps_limit");
+    kernel_features[static_cast<int>(KernelFeature::LOW_LIMIT)] = HaveCgKnob("memory", "memory.low_limit_in_bytes");
     kernel_features[static_cast<int>(KernelFeature::RECHARGE_ON_PGFAULT)] =
         HaveCgKnob("memory", "memory.recharge_on_pgfault");
     kernel_features[static_cast<int>(KernelFeature::MAX_RSS)] = HaveMaxRss();
     kernel_features[static_cast<int>(KernelFeature::CFQ)] = IsCfqActive();
 
     std::cout << "Kernel features:" << std::endl;
-    std::cout << std::left << std::setw(30) << "  CFS_RESERVE" <<
-        (KernelSupports(KernelFeature::CFS_RESERVE) ? "yes" : "no") << std::endl;
-    std::cout << std::left << std::setw(30) << "  CFS_BANDWIDTH" <<
-        (KernelSupports(KernelFeature::CFS_BANDWIDTH) ? "yes" : "no") << std::endl;
-    std::cout << std::left << std::setw(30) << "  CFS_GROUPSCHED" <<
-        (KernelSupports(KernelFeature::CFS_GROUPSCHED) ? "yes" : "no") << std::endl;
-    std::cout << std::left << std::setw(30) << "  FSIO" <<
-        (KernelSupports(KernelFeature::FSIO) ? "yes" : "no") << std::endl;
-    std::cout << std::left << std::setw(30) << "  LOW_LIMIT" <<
-        (KernelSupports(KernelFeature::LOW_LIMIT) ? "yes" : "no") << std::endl;
-    std::cout << std::left << std::setw(30) << "  RECHARGE_ON_PGFAULT" <<
-        (KernelSupports(KernelFeature::RECHARGE_ON_PGFAULT) ? "yes" : "no") << std::endl;
-    std::cout << std::left << std::setw(30) << "  MAX_RSS" <<
-        (KernelSupports(KernelFeature::MAX_RSS) ? "yes" : "no") << std::endl;
-    std::cout << std::left << std::setw(30) << "  CFQ" <<
-        (KernelSupports(KernelFeature::CFQ) ? "yes" : "no") << std::endl;
+    std::cout << std::left << std::setw(30) << "  CFS_RESERVE"
+              << (KernelSupports(KernelFeature::CFS_RESERVE) ? "yes" : "no") << std::endl;
+    std::cout << std::left << std::setw(30) << "  CFS_BANDWIDTH"
+              << (KernelSupports(KernelFeature::CFS_BANDWIDTH) ? "yes" : "no") << std::endl;
+    std::cout << std::left << std::setw(30) << "  CFS_GROUPSCHED"
+              << (KernelSupports(KernelFeature::CFS_GROUPSCHED) ? "yes" : "no") << std::endl;
+    std::cout << std::left << std::setw(30) << "  FSIO" << (KernelSupports(KernelFeature::FSIO) ? "yes" : "no")
+              << std::endl;
+    std::cout << std::left << std::setw(30) << "  LOW_LIMIT"
+              << (KernelSupports(KernelFeature::LOW_LIMIT) ? "yes" : "no") << std::endl;
+    std::cout << std::left << std::setw(30) << "  RECHARGE_ON_PGFAULT"
+              << (KernelSupports(KernelFeature::RECHARGE_ON_PGFAULT) ? "yes" : "no") << std::endl;
+    std::cout << std::left << std::setw(30) << "  MAX_RSS" << (KernelSupports(KernelFeature::MAX_RSS) ? "yes" : "no")
+              << std::endl;
+    std::cout << std::left << std::setw(30) << "  CFQ" << (KernelSupports(KernelFeature::CFQ) ? "yes" : "no")
+              << std::endl;
 }
-}
+}  // namespace test

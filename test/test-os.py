@@ -7,7 +7,8 @@ import shutil
 conn = porto.Connection(timeout=30)
 
 def ExpectRunlevel(ct, level):
-    r = conn.Run(ct.name + '/runlevel', wait=10, command='bash -c \'for i in `seq 50` ; do [ "`runlevel`" = "{}" ] && break ; sleep 0.1 ; done; runlevel\''.format(level))
+    r = conn.Run(ct.name + '/runlevel', wait=10, isolate=False,
+                 command='bash -c \'for i in `seq 50` ; do [ "`runlevel`" = "{}" ] && break ; sleep 0.1 ; done; runlevel\''.format(level))
     ExpectEq(r['stdout'].strip(), level)
     ExpectEq(r['exit_code'], '0')
     r.Destroy()
@@ -31,7 +32,7 @@ def CheckCgroupHierarchy(ct, haveCgroups):
     if haveCgroups:
         ExpectEq(len(res_cgroups), 16)
     else:
-        res_cgroups == ['systemd']
+        ExpectEq(res_cgroups, ['systemd'])
     r.Destroy()
 
     # Check cgroup hierarchy in child container
@@ -113,7 +114,7 @@ try:
     }""")
 
     m = conn.Run("m", root_volume={'layers': ["ubuntu-noble"]})
-    a = conn.Run("m/a", virt_mode='os')
+    a = conn.Run("m/a", virt_mode='os', cgroupfs='none')
     ExpectRunlevel(a, 'N 5')
     a.Stop()
     a.Start()
@@ -125,6 +126,7 @@ try:
     m = conn.Run("m", root_volume={'layers': ["ubuntu-noble"]})
     a = conn.Create("m/a")
     a.SetProperty('virt_mode', 'os')
+    a.SetProperty('cgroupfs', 'none')
     a.SetProperty('capabilities[SYS_ADMIN]', 'false')
     a.Start()
     CheckCgroupHierarchy(a, False)

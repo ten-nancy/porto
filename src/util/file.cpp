@@ -123,12 +123,6 @@ void TFile::Close(void) {
     SetFd = -1;
 }
 
-void TFile::Swap(TFile &other) {
-    int tmp = Fd;
-    SetFd = other.Fd;
-    other.SetFd = tmp;
-}
-
 static void closeAllExceptSlow(const TError &reason, const std::vector<int> &except) {
     L_WRN("TFile::CloseAllExcept fallback due to {}", reason);
     int max = getdtablesize();
@@ -467,8 +461,10 @@ TError TFile::OpenDirStrictAt(const TFile &dir, const TPath &path) {
 TError TFile::MknodAt(const TPath &path, int mode, int dev) const {
     if (path.IsAbsolute())
         return TError(EError::InvalidPath, "Absolute path {}", path.Path);
-    if (mknodat(Fd, path.c_str(), mode, dev))
-        return TError::System("Cannot mknodat {} {}", RealPath(), path);
+    if (mknodat(Fd, path.c_str(), mode, dev)) {
+        int eno = errno;
+        return TError(EError::Unknown, eno, "Cannot mknodat {} {}", RealPath(), path);
+    }
     return OK;
 }
 
@@ -479,36 +475,52 @@ TError TFile::MkfileAt(const TPath &path, int mode) const {
 TError TFile::MkdirAt(const TPath &path, int mode) const {
     if (path.IsAbsolute())
         return TError(EError::InvalidPath, "Absolute path {}", path.Path);
-    if (mkdirat(Fd, path.c_str(), mode))
-        return TError::System("Cannot mkdirat {} {}", RealPath(), path);
+    if (mkdirat(Fd, path.c_str(), mode)) {
+        int eno = errno;
+        return TError(EError::Unknown, eno, "Cannot mkdirat {} {}", RealPath(), path);
+    }
     return OK;
 }
 
 TError TFile::CreateDirAllAt(const TFile &dir, const TPath &path, int mode, const TCred &cred) {
-    TError error;
+    return CreateDirAllAt(dir, path, {mode_t(mode), cred, 0});
+}
 
-    error = Dup(dir);
+TError TFile::CreateDirAllAt(const TFile &dir, const TPath &path, const TDirectoryOptions &options) {
+    if (path.IsAbsolute())
+        return TError(EError::InvalidPath, "Absolute path {}", path.Path);
+    auto error = Dup(dir);
     if (error)
         return error;
 
+    struct open_how how = {};
+    how.flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    how.resolve = options.Resolve;
     for (auto name: path.Components()) {
         if (name == "..")
             return TError(EError::InvalidPath, "Non-normal path {}", path.Path);
-        error = OpenDirStrictAt(*this, name);
-        if (error && error.Errno == ENOENT) {
-            error = MkdirAt(name, mode);
-            if (!error) {
-                error = ChownAt(name, cred);
+        TFile child;
+        error = child.OpenHow(Fd, name, how);
+        if (error) {
+            if (error.Errno != ENOENT)
+                return error;
+
+            error = MkdirAt(name, options.Mode);
+            if (error && error.Errno != EEXIST)
+                return error;
+
+            bool created = !error;
+            error = child.OpenHow(Fd, name, how);
+            if (error)
+                return error;
+            if (created) {
+                error = child.Chown(options.Owner);
                 if (error)
                     return error;
-            } else if (error.Errno != EEXIST)
-                return error;
-            error = OpenDirStrictAt(*this, name);
+            }
         }
-        if (error)
-            return error;
+        Swap(child);
     }
-
     return OK;
 }
 

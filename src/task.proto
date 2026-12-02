@@ -6,8 +6,8 @@ import "seccomp.proto";
 
 // Private, same-build startup protocol. Descriptors are indices in the SCM_RIGHTS list.
 message TTaskSpec {
-    reserved 4, 9, 21, 22, 25, 26, 27, 28;
-    reserved "triple_fork", "reserve_init_fd", "ipc_fd", "uts_fd", "mnt_fd", "root_fd", "cwd_fd", "cg_fd";
+    reserved 4, 9, 21, 22, 25, 26, 27, 28, 41;
+    reserved "triple_fork", "reserve_init_fd", "ipc_fd", "uts_fd", "mnt_fd", "root_fd", "cwd_fd", "cg_fd", "ulimit";
 
     required string name = 2;
     required uint32 id = 3;
@@ -41,7 +41,6 @@ message TTaskSpec {
     optional uint64 cap_bound = 38;
     optional uint64 init_cap_bound = 39;
     optional uint32 umask = 40;
-    optional string ulimit = 41;
     message TEnvVar { required string name = 1; required string value = 2; }
     repeated TEnvVar env = 42;
     optional string command = 43;
@@ -56,16 +55,7 @@ message TTaskSpec {
     optional string hostname = 51;
     repeated string autoconf = 52;
     optional uint32 autoconf_timeout = 53;
-    message TDevice {
-        required string path = 1;
-        required uint64 node = 2;
-        required uint32 uid = 3;
-        required uint32 gid = 4;
-        required uint32 mode = 5;
-        optional bool wildcard = 6;
-        optional bool may_mknod = 7;
-    }
-    repeated TDevice devices = 54;
     optional bool ptrace_protection = 55;
     optional string operation_id = 56;
+    optional bool userns = 57;
 }

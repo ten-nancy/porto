@@ -1,60 +1,58 @@
-#include <iostream>
-#include <thread>
+#include <algorithm>
 #include <atomic>
 #include <csignal>
-#include <vector>
+#include <iostream>
 #include <map>
-#include <algorithm>
+#include <thread>
+#include <vector>
 
 #include "config.hpp"
-#include "util/string.hpp"
 #include "test.hpp"
+#include "util/string.hpp"
 
 extern "C" {
-#include <unistd.h>
 #include <sys/types.h>
+#include <unistd.h>
 }
 
 namespace test {
 
-static std::vector<std::map<std::string, std::string>> vtasks =
-{
+static std::vector<std::map<std::string, std::string>> vtasks = {
     {
-        { "command", "bash -ec 'sleep $N'" },
-        { "env", "N=1" },
-        { "stdout", "" },
-        { "stderr", "" },
-        { "exit_status", "0" },
-        { "timeout", "5" },
+        {"command", "bash -ec 'sleep $N'"},
+        {"env", "N=1"},
+        {"stdout", ""},
+        {"stderr", ""},
+        {"exit_status", "0"},
+        {"timeout", "5"},
     },
     {
-        { "command", "bash -ec 'echo $A'" },
-        { "env", "A=qwerty" },
-        { "stdout", "qwerty\n" },
-        { "stderr", "" },
-        { "exit_status", "0" },
-        { "timeout", "5" },
+        {"command", "bash -ec 'echo $A'"},
+        {"env", "A=qwerty"},
+        {"stdout", "qwerty\n"},
+        {"stderr", ""},
+        {"exit_status", "0"},
+        {"timeout", "5"},
     },
     {
-        { "parent", "meta" },
-        { "name", "test" },
+        {"parent", "meta"},
+        {"name", "test"},
 
-        { "command", "bash -ec 'echo $A && false'" },
-        { "env", "A=qwerty" },
-        { "stdout", "qwerty\n" },
-        { "stderr", "" },
-        { "exit_status", "256" },
-        { "timeout", "5" },
+        {"command", "bash -ec 'echo $A && false'"},
+        {"env", "A=qwerty"},
+        {"stdout", "qwerty\n"},
+        {"stderr", ""},
+        {"exit_status", "256"},
+        {"timeout", "5"},
     },
     {
-        { "command", "bash -ec 'for i in $A; do sleep 1; echo $i >&2; done'" },
-        { "env", "A=1 2 3" },
-        { "stdout", "" },
-        { "stderr", "1\n2\n3\n" },
-        { "exit_status", "0" },
-        { "timeout", "10" },
-    }
-};
+        {"command", "bash -ec 'for i in $A; do sleep 1; echo $i >&2; done'"},
+        {"env", "A=1 2 3"},
+        {"stdout", ""},
+        {"stderr", "1\n2\n3\n"},
+        {"exit_status", "0"},
+        {"timeout", "10"},
+    }};
 
 static void Create(Porto::Connection &api, const std::string &name, const std::string &cwd) {
     std::vector<std::string> containers;
@@ -63,12 +61,12 @@ static void Create(Porto::Connection &api, const std::string &name, const std::s
 
     containers.clear();
     ExpectApiSuccess(api.List(containers));
-    Expect(std::find(containers.begin(),containers.end(),name) == containers.end());
+    Expect(std::find(containers.begin(), containers.end(), name) == containers.end());
     auto ret = api.Create(name);
     Expect(ret == EError::Success || ret == EError::ContainerAlreadyExists);
     containers.clear();
     ExpectApiSuccess(api.List(containers));
-    Expect(std::find(containers.begin(),containers.end(),name) != containers.end());
+    Expect(std::find(containers.begin(), containers.end(), name) != containers.end());
 
     if (cwd.length()) {
         TPath f(cwd);
@@ -131,7 +129,7 @@ static void WaitDead(Porto::Connection &api, std::string name, std::string timeo
     StringToInt(timeout, t);
     while (t--) {
         ExpectApiSuccess(api.GetData(name, "state", ret));
-        Say() << "Poll " << name << ": "<< ret << std::endl;
+        Say() << "Poll " << name << ": " << ret << std::endl;
         if (ret == "dead")
             return;
         PauseResume(api, name);
@@ -173,7 +171,7 @@ static void Destroy(Porto::Connection &api, const std::string &name, const std::
     Say() << "Destroy container: " << name << std::endl;
 
     ExpectApiSuccess(api.List(containers));
-    Expect(std::find(containers.begin(),containers.end(),name) != containers.end());
+    Expect(std::find(containers.begin(), containers.end(), name) != containers.end());
     auto error = (EError)api.Destroy(name);
     // portod may be killed during invocation of destroy (so it might or might
     // not destroy the container), expect either success (if portod was
@@ -182,7 +180,7 @@ static void Destroy(Porto::Connection &api, const std::string &name, const std::
     Expect(error == EError::Success || error == EError::ContainerDoesNotExist);
     containers.clear();
     ExpectApiSuccess(api.List(containers));
-    Expect(std::find(containers.begin(),containers.end(),name) == containers.end());
+    Expect(std::find(containers.begin(), containers.end(), name) == containers.end());
 
     if (cwd.length())
         (void)TPath(cwd).RemoveAll();
@@ -267,7 +265,7 @@ int StressTest(int threads, int iter, bool killPorto) {
         thrTasks.push_back(std::thread(Tasks, i, iter));
     if (killPorto)
         thrKill = std::thread(StressKill);
-    for (auto& th : thrTasks)
+    for (auto &th: thrTasks)
         th.join();
     done++;
     if (killPorto)
@@ -279,4 +277,4 @@ int StressTest(int threads, int iter, bool killPorto) {
 
     return 0;
 }
-}
+}  // namespace test

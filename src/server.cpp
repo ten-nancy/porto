@@ -486,6 +486,8 @@ static TError CreateRootContainer() {
     if (error)
         return error;
 
+    SystemClient.ClientContainer = RootContainer;
+
     PORTO_ASSERT(RootContainer->Id == ROOT_CONTAINER_ID);
     PORTO_ASSERT(RootContainer->IsRoot());
 
@@ -641,6 +643,12 @@ void PrepareServer() {
         }
         if (!properties.Properties.empty())
             ExtraProperties.emplace_back(properties);
+    }
+
+    if (config().daemon().enable_fuse() && !TPath("/sys/module/fuse").Exists()) {
+        error = RunCommand({"modprobe", "fuse"});
+        if (error)
+            L_WRN("Cannot load fuse module: {}", error);
     }
 
     InitPortoGroups();
@@ -885,8 +893,6 @@ void RestoreState() {
     auto error = CreateRootContainer();
     if (error)
         FatalError("Cannot create root container", error);
-
-    SystemClient.ClientContainer = RootContainer;
 
     L_SYS("Restore containers...");
     RestoreContainers();

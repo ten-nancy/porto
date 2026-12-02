@@ -59,9 +59,6 @@ int SetIoPrio(pid_t pid, int ioprio);
 TError Pipe(TFile &r, TFile &w, int flags);
 
 class TPidFd {
-    TPidFd(const TPidFd &) = delete;
-    TPidFd &operator=(const TPidFd &) = delete;
-
 public:
     TFile PidFd;
 
@@ -82,6 +79,7 @@ public:
     TError Kill(int signo) const;
     TError KillWait(int signo, int timeoutMs) const;
     TError OpenProcFd(TFile &procFd) const;
+    TError SetNs(int type) const;
     pid_t GetPid() const;
     operator bool() const {
         return bool(PidFd);

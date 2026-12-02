@@ -65,6 +65,7 @@ public:
     TError InitGroups(const std::string &user);
 
     TError Apply() const;
+    TError SetupMapping(const TFile &procFd) const;
 
     uid_t GetUid() const {
         return Uid;
@@ -94,6 +95,10 @@ public:
 
     bool IsRootUser() const {
         return Uid == RootUser;
+    }
+
+    bool IsRootGroup() const {
+        return Gid == RootGroup;
     }
 
     bool IsUnknown() const {
