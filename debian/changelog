@@ -1,3 +1,51 @@
+porto (5.4.0) unstable; urgency=low
+  [ ovov ]
+      porto: pod-level userns
+      cpuset: fix spec validation
+      task: move setup to separate exec
+      proto: extract error from rpc
+      container, stream: refactoring
+      container: remove userns impl
+      porto: remove obsolete code
+      network: optimize soft limits restore
+      volume: remove async umount
+      debian: add lz4 dep for tests
+      container: add memory bandwidth limits
+      add tests on noble+linux-5.15
+      debian: add deps for porto-tests
+      porto: use new mount-api
+      util/path: split path into path and file
+      volume: fix file-bind restore
+      util/path: drop old GetMountId
+      util/path: use statx for mountpoint check
+      volume: fix guarantee
+      volume: remove unused backends
+      porto: refactor build and tests
+      task: wait for autoconf in portod
+      container, property: add mem_set
+      cgroup: explicitly set memory high on cgroup-v2
+      cpuset: allow jail to occupy whole host or numa-node
+  [ dmitrygx ]
+      net: add native IPoIB networking for containers
+      net: do not accumulate xvlan settings and properties on every parse
+  [ dschervov ]
+      ci: remove debian package suffix
+      porto, ci: enable check for commit description
+      layer: add support for LZ4
+  [ alexperevalov ]
+      cgroup: 755 for cgroup rw
+      property: allow cgroupfs none->ro for child containers
+      rpc: expose cgroup version in GetSystem
+      portod: restrict children's cgroupfs property
+      portod: change cgroupfs rw DAC
+      portod: adopt test-systemd unit test for cgroup2
+      portod:fix bind-mount TOCTOU in storage symlink race
+  [ buglloc ]
+      client: fix write access check to use file fd
+  last commit: e1cfc8b8257a8d45f5c9a2323f050e587905b1ba
+
+ -- Porto Team <porto@yandex-team.ru>  Wed, 02 Dec 2026 20:43:36 -0000
+
 porto (5.3.59) unstable; urgency=low
   [ ovov ]
       master: fix event loop
