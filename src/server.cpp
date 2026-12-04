@@ -622,7 +622,7 @@ void PrepareServer() {
     }
 
     EnableRwCgroupFs = config().container().enable_rw_cgroupfs();
-    EnableOsModeCgroupNs = EnableRwCgroupFs || config().container().use_os_mode_cgroupns();
+    EnableOsModeCgroupNs = config().container().use_os_mode_cgroupns();
     RequestHandlingDelayMs = config().daemon().request_handling_delay_ms();
 
     for (const auto &extraProp: config().container().extra_properties()) {
