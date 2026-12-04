@@ -1,3 +1,10 @@
+porto (5.4.2) unstable; urgency=low
+  [ ovov ]
+      porto: explicit EnableOsModeCgroupNs
+  last commit: 60c97687c8c07670e4ec75e1e761e5538fd56651
+
+ -- Porto Team <porto@yandex-team.ru>  Fri, 04 Dec 2026 13:31:44 -0000
+
 porto (5.4.1) unstable; urgency=low
   [ ovov ]
       filesystem: move run mounts
