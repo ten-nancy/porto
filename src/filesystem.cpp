@@ -478,11 +478,17 @@ TError TMountNamespace::CleanRoot(const TMountFd &rootFd) {
     auto error = rootFd.Chdir();
     if (error)
         return error;
-    for (auto path: {"proc", "sys", "dev"}) {
+    for (auto path: {"proc", "sys"}) {
         error = TPath(path).UmountAll();
         if (error)
             return error;
     }
+    if (InsideUserNs || !Root.IsRoot())
+        error = TPath("dev").UmountAll();
+    else if (IsolateRun)
+        error = TPath("dev/shm").UmountAll();
+    if (error)
+        return error;
     error = TPath("/").Chdir();
     if (error)
         return error;
@@ -491,6 +497,9 @@ TError TMountNamespace::CleanRoot(const TMountFd &rootFd) {
 
 /* Inside userns, portod supplies the mount with device nodes already populated. */
 TError TMountNamespace::MountDev(const TFile &rootFd, TMountFd &devFd) {
+    if (Root.IsRoot() && !InsideUserNs)
+        return devFd.OpenDirAt(rootFd, "dev");
+
     auto error = MakeDir(rootFd, "dev", 0755);
     if (error)
         return error;
@@ -800,7 +809,6 @@ TError TMountNamespace::OpenBindSources(std::vector<std::pair<const TBindMount *
 }
 
 TError TMountNamespace::MountFilesystems(const TMountFd &rootFd, TMountFd &portoSock) {
-    TMountFd shm;
     TError error;
     if (RootRo) {
         error = rootFd.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
@@ -809,7 +817,7 @@ TError TMountNamespace::MountFilesystems(const TMountFd &rootFd, TMountFd &porto
     }
 
     const bool inheritRun = !InsideUserNs && Root.IsRoot() && !IsolateRun;
-    if (!InsideUserNs && Root.IsRoot()) {
+    if (!InsideUserNs && Root.IsRoot() && IsolateRun) {
         // Clear unbindable flags while preserving existing slave links.
         for (uint64_t propagation: {MS_SHARED, MS_SLAVE}) {
             error = rootFd.SetPropagation(propagation, true);
@@ -822,12 +830,6 @@ TError TMountNamespace::MountFilesystems(const TMountFd &rootFd, TMountFd &porto
         if (error)
             return error;
     }
-    if (inheritRun && rootFd.IsDirectoryAt("dev/shm", true)) {
-        error = shm.Clone(rootFd, "dev/shm", true);
-        if (error)
-            return error;
-    }
-
     error = CleanRoot(rootFd);
     if (error)
         return error;
@@ -842,10 +844,7 @@ TError TMountNamespace::MountFilesystems(const TMountFd &rootFd, TMountFd &porto
 
     if (!inheritRun)
         return MountRun(rootFd, DevMount, portoSock);
-    if (!shm)
-        return OK;
-
-    return shm.Move(DevMount, "shm");
+    return OK;
 }
 
 TError TMountNamespace::Setup() {

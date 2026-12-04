@@ -702,6 +702,8 @@ static void FreshRunTest(bool unbindable) {
     const string root = Proc(result.Task.Pid) + "/root";
     CheckFreshRun(root);
     CHECK(Read(root + PORTO_SOCKET_PATH) == "file mount");
+    CHECK(TPath("/dev").IsSameInode(root + "/dev"));
+    CHECK(TPath("/dev/pts").IsSameInode(root + "/dev/pts"));
     CHECK(Read(root + "/run/portorun-service/nested/marker") == "parent mount");
     CHECK(Read(root + "/run/portorun-service/nested/child/marker") == "nested mount");
     CHECK(Read(root + "/run/portorun-file") == "file mount");
@@ -958,7 +960,7 @@ static void PrepareInheritedDev() {
     CHECK(marker.good());
 }
 
-static void FreshDevTest() {
+static void DevTest(bool inherit) {
     auto before = MountState();
     PrepareInheritedDev();
     auto spec = Spec();
@@ -966,12 +968,20 @@ static void FreshDevTest() {
     spec.set_isolate(true);
     spec.set_new_mount_ns(true);
     spec.set_init_fd(0);
+    if (!inherit) {
+        CHECK(!mkdir("/run/portorun-dev-root", 0755));
+        spec.mutable_mount()->set_root("/run/portorun-dev-root");
+    }
     TFd init(open(Init.c_str(), O_RDONLY));
     auto result = Exchange(spec, {init.Fd});
     CHECK(result.Errors == vector<int>{0});
     const string root = Proc(result.Task.Pid) + "/root";
     CHECK(!access((root + "/dev/null").c_str(), F_OK));
-    CHECK(access((root + "/dev/portorun-inherited").c_str(), F_OK) < 0 && errno == ENOENT);
+    CHECK(TPath("/dev").IsSameInode(root + "/dev") == inherit);
+    if (inherit)
+        CHECK(Read(root + "/dev/portorun-inherited") == "parent device tree");
+    else
+        CHECK(access((root + "/dev/portorun-inherited").c_str(), F_OK) < 0 && errno == ENOENT);
     CHECK(ReadOnly(root + "/proc/kcore"));
     TFd kcore(open((root + "/proc/kcore").c_str(), O_RDONLY | O_CLOEXEC));
     char byte;
@@ -999,6 +1009,8 @@ static void PtmxTest() {
     spec.set_isolate(true);
     spec.set_new_mount_ns(true);
     spec.set_init_fd(0);
+    CHECK(!mkdir("/run/portorun-ptmx-root", 0755));
+    spec.mutable_mount()->set_root("/run/portorun-ptmx-root");
     TFd init(open(Init.c_str(), O_RDONLY));
     auto result = Exchange(spec, {init.Fd});
     CHECK(result.Errors == vector<int>{0});
@@ -1343,7 +1355,8 @@ static const TCase Cases[] = {{"true", TrueTest}, {"exit_status", ExitTest}, {"s
                               {"run_directory_limit_allows_99_nested", RunNestedBoundaryTest},
                               {"run_directory_limit_rejects_100_nested", RunNestedLimitTest},
                               {"run_directory_limit_counts_specials", RunSpecialLimitTest},
-                              {"fresh_dev_masks_kcore", FreshDevTest},
+                              {"fresh_dev_masks_kcore", [] { DevTest(false); }},
+                              {"dev_inherits_parent", [] { DevTest(true); }},
                               {"devpts_ptmx_defaults", PtmxTest},
                               {"triple_fork_nested_pid_namespace", TripleTest},
                               {"parent_pidfd_namespaces_root_cwd", ParentTest},

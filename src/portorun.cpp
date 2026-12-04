@@ -299,12 +299,15 @@ struct TTaskRun {
 
     TError ConfigureFilesystem() {
         if (Spec.new_mount_ns()) {
-            auto error = SendCode(TaskMsg::MakeMounts);
-            if (error)
-                return error;
-            error = Sock.RecvFd(Mnt.DevMount.SetFd, MSG_CMSG_CLOEXEC);
-            if (error)
-                return error;
+            TError error;
+            if (!Mnt.Root.IsRoot() || Mnt.InsideUserNs) {
+                error = SendCode(TaskMsg::MakeMounts);
+                if (error)
+                    return error;
+                error = Sock.RecvFd(Mnt.DevMount.SetFd, MSG_CMSG_CLOEXEC);
+                if (error)
+                    return error;
+            }
 
             if (Spec.mount().inside_userns()) {
                 error = Sock.RecvFd(Mnt.ProcMount.SetFd, MSG_CMSG_CLOEXEC);
@@ -340,9 +343,7 @@ struct TTaskRun {
             auto error = TPath("/etc/hostname").WritePrivate(Spec.hostname() + "\n");
             if (error)
                 return error;
-            error = SetHostName(Spec.hostname());
-            if (error)
-                return error;
+            return SetHostName(Spec.hostname());
         }
         return OK;
     }
