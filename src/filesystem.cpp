@@ -1,5 +1,7 @@
 #include "filesystem.hpp"
 
+#include <algorithm>
+
 #include "cgroup.hpp"
 #include "common.hpp"
 #include "mount.pb.h"
@@ -10,6 +12,7 @@ extern "C" {
 #include <linux/fs.h>
 #include <linux/kdev_t.h>
 #include <linux/magic.h>
+#include <linux/openat2.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -287,6 +290,7 @@ void TMountNamespace::Load(const runtime::TMountSpec &spec) {
     Root = spec.root();
     RootRo = spec.root_ro();
     BindPortoSock = spec.bind_porto_sock();
+    IsolateRun = spec.isolate_run();
     RunSize = spec.run_size();
     Systemd = spec.systemd();
     BindCred.SetUid(spec.bind_uid());
@@ -468,13 +472,13 @@ TError TMountNamespace::OpenRoot(TMountFd &rootFd) {
     return error;
 }
 
-/* Remove inherited system mounts before applying root_readonly and mounting replacements. */
+/* Remove inherited system mounts before mounting replacements. */
 TError TMountNamespace::CleanRoot(const TMountFd &rootFd) {
     // umount has no fd-relative form. Locked inherited mounts remain underneath replacements.
     auto error = rootFd.Chdir();
     if (error)
         return error;
-    for (auto path: {"proc", "sys", "dev", "run"}) {
+    for (auto path: {"proc", "sys", "dev"}) {
         error = TPath(path).UmountAll();
         if (error)
             return error;
@@ -482,8 +486,6 @@ TError TMountNamespace::CleanRoot(const TMountFd &rootFd) {
     error = TPath("/").Chdir();
     if (error)
         return error;
-    if (RootRo)
-        return rootFd.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
     return OK;
 }
 
@@ -524,48 +526,199 @@ TError TMountNamespace::MountDev(const TFile &rootFd, TMountFd &devFd) {
     return error;
 }
 
-TError TMountNamespace::MountRun(const TFile &rootFd, const TFile &devFd, TMountFd &portoSock) {
-    TMountFd run;
-    auto error = MakeDir(rootFd, "run", 0755);
+constexpr uint64_t RUN_SUBDIR_LIMIT = 100u;
+
+static TError ListRun(const TFile &rootFd, std::vector<std::string> &paths, std::vector<struct stat> &stats) {
+    TFile run;
+    auto error = run.OpenDirAt(rootFd, "run");
+    if (error)
+        return error.Errno == ENOENT ? OK : error;
+
+    std::vector<std::string> subdirs;
+    error = run.ListSubdirs(subdirs);
     if (error)
         return error;
 
-    error = run.Create("tmpfs", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME,
-                       {"mode=755", "size=" + std::to_string(RunSize)});
+    /* We want to recreate /run dir tree with up to RUN_SUBDIR_LIMIT nodes */
+    if (subdirs.size() >= RUN_SUBDIR_LIMIT)
+        return TError("Too many subdirectories in /run!");
+
+    paths.reserve(RUN_SUBDIR_LIMIT);
+    for (const auto &d: subdirs) {
+        /* Skip creating special directories, we'll do it later */
+        if (d == "shm" || d == "lock")
+            continue;
+
+        paths.push_back(d);
+    }
+
+    for (auto it = paths.begin(); it != paths.end(); ++it) {
+        TFile current;
+        error = current.OpenHow(run, *it, {O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOCTTY, 0, RESOLVE_NO_SYMLINKS});
+        if (error)
+            return error;
+
+        stats.emplace_back();
+        error = current.Stat(stats.back());
+        if (error)
+            return error;
+
+        error = current.ListSubdirs(subdirs);
+        if (error)
+            return error;
+
+        if (subdirs.size() + paths.size() >= RUN_SUBDIR_LIMIT)
+            return TError("Too many subdirectories in /run!");
+
+        for (const auto &dir: subdirs)
+            paths.push_back(*it + "/" + dir);
+    }
+
+    return OK;
+}
+
+static TError CopyRunDirectories(const TFile &rootFd, const TFile &run) {
+    std::vector<std::string> paths;
+    std::vector<struct stat> stats;
+    auto error = ListRun(rootFd, paths, stats);
     if (error)
         return error;
 
-    error = run.Move(rootFd, "run");
+    for (unsigned i = 0; i < paths.size(); ++i) {
+        mode_t mode = stats[i].st_mode;
+        if ((mode & 01002) == 02) {
+            L("Other writable without sticky: {}", paths[i]);
+            mode &= ~02;
+        }
+        error = run.MkdirAt(paths[i], mode);
+        if (error)
+            return error;
+        error = run.ChownAt(paths[i], stats[i].st_uid, stats[i].st_gid);
+        if (error)
+            return error;
+        error = run.ChmodAt(paths[i], mode);
+        if (error)
+            return error;
+    }
+    return OK;
+}
+
+static TError OpenRunMounts(const TFile &rootFd, const TPath &runPath,
+                            std::vector<std::pair<TPath, TMountFd>> &sources) {
+    std::vector<TMount> mounts;
+    auto error = TPath::ListAllMounts(mounts);
     if (error)
         return error;
+    std::sort(mounts.begin(), mounts.end(), [](const TMount &a, const TMount &b) { return a.Target < b.Target; });
+    for (const auto &mount: mounts) {
+        auto path = runPath.InnerPath(mount.Target, false);
+        if (path.IsEmpty() || path == "." || path == "lock")
+            continue;
+        TFile file;
+        error = file.OpenHow(rootFd, TPath("run") / path, {O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS});
+        if (error && (error.Errno == ENOENT || error.Errno == ENOTDIR || error.Errno == ELOOP))
+            continue;
+        if (error)
+            return error;
+        int mountId;
+        error = file.GetMountId(mountId);
+        if (error)
+            return error;
+        if (mountId != mount.MountId)
+            continue;
+        sources.emplace_back(path, TMountFd());
+        error = sources.back().second.Clone(file, "", false);
+        if (error)
+            return error;
+    }
+    return OK;
+}
 
-    error = MakeDir(run, "lock", 01777);
+static TError CopyRunMounts(std::vector<std::pair<TPath, TMountFd>> &sources, const TFile &run) {
+    for (auto &source: sources) {
+        TFile dir;
+        auto error = dir.CreateDirAllAt(run, source.second.IsDirectory() ? source.first : source.first.DirName(),
+                                        {0755, TCred(0, 0), RESOLVE_NO_SYMLINKS});
+        if (error)
+            return error;
+        if (!source.second.IsDirectory()) {
+            error = dir.MkfileAt(source.first.BaseName(), 0);
+            if (error && error.Errno != EEXIST)
+                return error;
+        }
+        error = source.second.Move(run, source.first);
+        if (error)
+            return error;
+    }
+    return OK;
+}
+
+static TError CleanRun(const TFile &rootFd) {
+    auto error = rootFd.Chdir();
     if (error)
         return error;
+    error = TPath("run").UmountAll();
+    if (error)
+        return error;
+    return TPath("/").Chdir();
+}
 
+static TError MountRunSpecials(const TFile &run, TMountFd &portoSock) {
+    auto error = MakeDir(run, "lock", 01777);
+    if (error)
+        return error;
     error =
         BindMount(run, "lock", run, "lock", {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC, 0, 0}, false);
     if (error)
         return error;
-
     error = MakeDir(run, "shm", 01777);
     if (error)
         return error;
+    if (portoSock) {
+        auto path = TPath("/run").InnerPath(PORTO_SOCKET_PATH, false);
+        error = run.MkfileAt(path, 0);
+        if (error)
+            return error;
+        return portoSock.Move(run, path);
+    }
+    return OK;
+}
 
+TError TMountNamespace::MountRun(const TFile &rootFd, const TFile &devFd, TMountFd &portoSock) {
+    TMountFd run;
+    std::vector<std::pair<TPath, TMountFd>> sources;
+    TError error;
+    if (IsolateRun && !InsideUserNs) {
+        error = OpenRunMounts(rootFd, Root / "run", sources);
+        if (error)
+            return error;
+    }
+    error = CleanRun(rootFd);
+    if (error)
+        return error;
+    error = run.Create("tmpfs", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME,
+                       {"mode=755", "size=" + std::to_string(RunSize)});
+    if (error)
+        return error;
+    if (!InsideUserNs) {
+        error = CopyRunDirectories(rootFd, run);
+        if (error)
+            return error;
+    }
+    error = MakeDir(rootFd, "run", 0755);
+    if (error)
+        return error;
+    error = run.Move(rootFd, "run");
+    if (error)
+        return error;
+    error = MountRunSpecials(run, portoSock);
+    if (error)
+        return error;
     error = BindMount(run, "shm", devFd, "shm",
                       {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME, MOUNT_ATTR__ATIME, 0}, false);
     if (error)
         return error;
-
-    if (portoSock) {
-        TPath path = TPath("/run").InnerPath(PORTO_SOCKET_PATH, false);
-        error = run.MkfileAt(path, 0);
-        if (error)
-            return error;
-
-        error = portoSock.Move(run, path);
-    }
-    return error;
+    return CopyRunMounts(sources, run);
 }
 
 TError TMountNamespace::MountProcSys(const TFile &rootFd, TMountFd &procFd, TMountFd &sysFd) {
@@ -646,6 +799,55 @@ TError TMountNamespace::OpenBindSources(std::vector<std::pair<const TBindMount *
     return OK;
 }
 
+TError TMountNamespace::MountFilesystems(const TMountFd &rootFd, TMountFd &portoSock) {
+    TMountFd shm;
+    TError error;
+    if (RootRo) {
+        error = rootFd.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
+        if (error)
+            return error;
+    }
+
+    const bool inheritRun = !InsideUserNs && Root.IsRoot() && !IsolateRun;
+    if (!InsideUserNs && Root.IsRoot()) {
+        // Clear unbindable flags while preserving existing slave links.
+        for (uint64_t propagation: {MS_SHARED, MS_SLAVE}) {
+            error = rootFd.SetPropagation(propagation, true);
+            if (error)
+                return error;
+        }
+    }
+    if (BindPortoSock && !inheritRun) {
+        error = portoSock.Clone(TFile(), PORTO_SOCKET_PATH, false);
+        if (error)
+            return error;
+    }
+    if (inheritRun && rootFd.IsDirectoryAt("dev/shm", true)) {
+        error = shm.Clone(rootFd, "dev/shm", true);
+        if (error)
+            return error;
+    }
+
+    error = CleanRoot(rootFd);
+    if (error)
+        return error;
+
+    error = MountDev(rootFd, DevMount);
+    if (error)
+        return error;
+
+    error = MountProcSys(rootFd, ProcMount, SysMount);
+    if (error)
+        return error;
+
+    if (!inheritRun)
+        return MountRun(rootFd, DevMount, portoSock);
+    if (!shm)
+        return OK;
+
+    return shm.Move(DevMount, "shm");
+}
+
 TError TMountNamespace::Setup() {
     TMountFd rootFd, traceFd, portoSock;
     std::vector<std::pair<const TBindMount *, TMountFd>> sources;
@@ -658,12 +860,6 @@ TError TMountNamespace::Setup() {
         error = traceFd.Clone(TFile(), "/sys/kernel/tracing", false);
         if (error)
             L_WRN("Cannot clone tracefs: {}", error);
-    }
-
-    if (BindPortoSock) {
-        error = portoSock.Clone(TFile(), PORTO_SOCKET_PATH, false);
-        if (error)
-            return error;
     }
 
     if (!ProcMount) {
@@ -680,19 +876,7 @@ TError TMountNamespace::Setup() {
     if (error)
         return error;
 
-    error = CleanRoot(rootFd);
-    if (error)
-        return error;
-
-    error = MountDev(rootFd, DevMount);
-    if (error)
-        return error;
-
-    error = MountRun(rootFd, DevMount, portoSock);
-    if (error)
-        return error;
-
-    error = MountProcSys(rootFd, ProcMount, SysMount);
+    error = MountFilesystems(rootFd, portoSock);
     if (error)
         return error;
 

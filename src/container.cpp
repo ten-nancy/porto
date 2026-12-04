@@ -2503,6 +2503,7 @@ void TContainer::DumpMount(runtime::TMountSpec &spec) const {
     spec.set_root(Root);
     spec.set_root_ro(RootRo);
     spec.set_bind_porto_sock(AccessLevel != EAccessLevel::None);
+    spec.set_isolate_run(Root == "/" && OsMode && Isolate);
     spec.set_run_size(GetMemLimit() / 2);
     spec.set_systemd(OsMode && Isolate && (Controllers & CGROUP_SYSTEMD)
                          ? CgroupDriver.GetContainerCgroup(*this, CgroupDriver.SystemdSubsystem.get())->GetName()

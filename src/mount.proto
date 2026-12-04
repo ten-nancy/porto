@@ -23,6 +23,7 @@ message TMountSpec {
     required string root = 2;
     required bool root_ro = 4;
     required bool bind_porto_sock = 5;
+    required bool isolate_run = 6;
     required uint64 run_size = 7;
     required string systemd = 8;
     required uint32 bind_uid = 9;

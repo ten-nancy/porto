@@ -33,6 +33,7 @@
 #include "common.hpp"
 #include "config.hpp"
 #include "rpc.pb.h"
+#include "src/filesystem.hpp"
 #include "src/task.hpp"
 #include "util/log.hpp"
 
@@ -258,6 +259,7 @@ static runtime::TTaskSpec Spec(const vector<string> &argv = {"/bin/true"}) {
     mount->set_root("/");
     mount->set_root_ro(false);
     mount->set_bind_porto_sock(false);
+    mount->set_isolate_run(false);
     mount->set_run_size(1024 * 1024);
     mount->set_systemd("");
     mount->set_bind_uid(0);
@@ -586,7 +588,6 @@ static void PrepareRunDirectories(const string &root) {
 }
 
 static void CheckFreshRun(const string &root) {
-    CHECK(access((root + "/run/portorun-service").c_str(), F_OK) < 0 && errno == ENOENT);
     CHECK(access((root + "/run/portorun-discarded").c_str(), F_OK) < 0 && errno == ENOENT);
     struct stat info;
     for (auto path: {"/run/lock", "/run/shm", "/dev/shm"}) {
@@ -607,6 +608,7 @@ static void RootTest() {
     spec.mutable_mount()->set_root("/run/portorun-root");
     CHECK(!mkdir(spec.mount().root().c_str(), 0755));
     PrepareRunDirectories(spec.mount().root());
+    CHECK(!mkdir("/run/parent-only", 0755));
     auto link = spec.mutable_mount()->add_symlink();
     link->set_path("/test-link");
     link->set_target("/dev/null");
@@ -623,6 +625,11 @@ static void RootTest() {
     CHECK(Read(root + "/proc/1/status").find("Pid:\t1\n") != string::npos);
     CHECK(ReadOnly(root + "/proc/sys"));
     CheckFreshRun(root);
+    CHECK(!stat((root + "/run/portorun-service").c_str(), &info));
+    CHECK(S_ISDIR(info.st_mode));
+    CHECK(!stat((root + "/run/portorun-service/nested").c_str(), &info));
+    CHECK(S_ISDIR(info.st_mode));
+    CHECK(access((root + "/run/parent-only").c_str(), F_OK) < 0 && errno == ENOENT);
     CHECK(access((spec.mount().root() + "/dev/null").c_str(), F_OK) < 0 && errno == ENOENT);
     Stop(result);
     CHECK(!access((spec.mount().root() + "/run/portorun-service/nested").c_str(), F_OK));
@@ -630,9 +637,41 @@ static void RootTest() {
 }
 
 static void PrepareRunMounts() {
+    CHECK(!mkdir("/run/shm", 01777));
+    CHECK(!mount("tmpfs", "/run/shm", "tmpfs", 0, "mode=1777"));
+    std::ofstream shared("/run/shm/marker");
+    shared << "shared memory";
+    shared.close();
+    CHECK(shared.good());
+    CHECK(!mkdir("/run/covered", 0755));
+    CHECK(!mkdir("/run/covered/hidden", 0755));
+    CHECK(!mkdir("/run/covered/hidden/child", 0755));
+    CHECK(!mount("tmpfs", "/run/covered/hidden/child", "tmpfs", 0, "mode=755"));
+    CHECK(!mkdir("/run/covered/link", 0755));
+    CHECK(!mkdir("/run/covered/link/child", 0755));
+    CHECK(!mount("tmpfs", "/run/covered/link/child", "tmpfs", 0, "mode=755"));
+    CHECK(!mount("tmpfs", "/run/covered", "tmpfs", 0, "mode=755"));
+    CHECK(!symlink("ignored", "/run/covered/link"));
+    std::ofstream covered("/run/covered/hidden");
+    covered << "covered mount";
+    covered.close();
+    CHECK(covered.good());
     CHECK(!mkdir("/run/portorun-service", 0755));
     CHECK(!mkdir("/run/portorun-service/nested", 0755));
     CHECK(!mount("tmpfs", "/run/portorun-service/nested", "tmpfs", 0, "mode=755"));
+    CHECK(!mkdir("/run/portorun-service/nested/child", 0755));
+    CHECK(!mount("tmpfs", "/run/portorun-service/nested/child", "tmpfs", 0, "mode=755"));
+    std::ofstream nested("/run/portorun-service/nested/child/marker");
+    nested << "nested mount";
+    nested.close();
+    CHECK(nested.good());
+    std::ofstream file("/run/portorun-file");
+    file << "file mount";
+    file.close();
+    CHECK(file.good());
+    CHECK(!link("/run/portorun-file", PORTO_SOCKET_PATH));
+    CHECK(!mount("/run/portorun-file", "/run/portorun-file", nullptr, MS_BIND, nullptr));
+    CHECK(!mount(nullptr, "/run/portorun-file", nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr));
     std::ofstream marker("/run/portorun-service/nested/marker");
     marker << "parent mount";
     marker.close();
@@ -643,23 +682,270 @@ static void PrepareRunMounts() {
     CHECK(discarded.good());
 }
 
-static void FreshRunTest() {
+static void FreshRunTest(bool unbindable) {
     auto before = MountState();
     PrepareRunMounts();
+    if (unbindable) {
+        CHECK(!mount(nullptr, "/run/portorun-service/nested", nullptr, MS_UNBINDABLE, nullptr));
+        CHECK(!mount(nullptr, "/run", nullptr, MS_UNBINDABLE, nullptr));
+    }
     auto spec = Spec();
     spec.set_meta(true);
     spec.set_isolate(true);
     spec.set_new_mount_ns(true);
     spec.set_init_fd(0);
+    spec.mutable_mount()->set_isolate_run(true);
+    spec.mutable_mount()->set_bind_porto_sock(true);
     TFd init(open(Init.c_str(), O_RDONLY));
     auto result = Exchange(spec, {init.Fd});
     CHECK(result.Errors == vector<int>{0});
     const string root = Proc(result.Task.Pid) + "/root";
     CheckFreshRun(root);
+    CHECK(Read(root + PORTO_SOCKET_PATH) == "file mount");
+    CHECK(Read(root + "/run/portorun-service/nested/marker") == "parent mount");
+    CHECK(Read(root + "/run/portorun-service/nested/child/marker") == "nested mount");
+    CHECK(Read(root + "/run/portorun-file") == "file mount");
+    CHECK(ReadOnly(root + "/run/portorun-file"));
+    CHECK(Read(root + "/run/covered/hidden") == "covered mount");
+    CHECK(Link(root + "/run/covered/link") == "ignored");
+    CHECK(Read(root + "/run/shm/marker") == "shared memory");
+    CHECK(access((root + "/dev/shm/marker").c_str(), F_OK) < 0 && errno == ENOENT);
+    CHECK(!TPath(root + "/run/shm").IsSameInode(root + "/dev/shm"));
+    CHECK(TPath("/run/portorun-file").IsSameInode(root + "/run/portorun-file"));
+    CHECK(!TPath("/run").IsSameInode(root + "/run"));
     Stop(result);
     CHECK(Read("/run/portorun-service/nested/marker") == "parent mount");
     CHECK(Read("/run/portorun-discarded") == "not a mount");
+    if (unbindable) {
+        TMountFd source;
+        auto error = source.Clone(TFile(), "/run/portorun-service/nested", false);
+        CHECK(error.Errno == EINVAL);
+    }
     CHECK(MountState() == before);
+}
+
+static void CheckInheritedRun() {
+    const bool runShm = TPath("/run/shm").Exists();
+    CHECK(!SetMountAttr(TFile(), "/dev/shm", {MOUNT_ATTR_RDONLY, 0, 0}, false));
+    auto spec = Spec();
+    spec.set_meta(true);
+    spec.set_new_mount_ns(true);
+    spec.set_init_fd(0);
+    spec.mutable_mount()->set_bind_porto_sock(true);
+    TFd init(open(Init.c_str(), O_RDONLY));
+    auto result = Exchange(spec, {init.Fd});
+    CHECK(result.Errors == vector<int>{0});
+    const string root = Proc(result.Task.Pid) + "/root";
+    CHECK(TPath("/run").IsSameInode(root + "/run"));
+    CHECK(TPath("/dev/shm").IsSameInode(root + "/dev/shm"));
+    CHECK(Read(root + "/dev/shm/marker") == Read("/dev/shm/marker"));
+    if (TPath("/dev/shm/nested").Exists())
+        CHECK(TPath("/dev/shm/nested").IsSameInode(root + "/dev/shm/nested"));
+    CHECK(ReadOnly(root + "/dev/shm"));
+    struct statvfs parent, child;
+    CHECK(!statvfs("/dev/shm", &parent));
+    CHECK(!statvfs((root + "/dev/shm").c_str(), &child));
+    CHECK(parent.f_flag == child.f_flag);
+    if (runShm) {
+        CHECK(Read(root + "/run/shm/marker") == Read("/run/shm/marker"));
+        CHECK(TPath("/run/shm").IsSameInode(root + "/run/shm"));
+    } else
+        CHECK(access((root + "/run/shm").c_str(), F_OK) < 0 && errno == ENOENT);
+    CHECK(Read(root + "/run/portorun-discarded") == "not a mount");
+    CHECK(Read(root + "/run/portorun-service/nested/child/marker") == "nested mount");
+    CHECK(Read(root + "/run/portorun-file") == "file mount");
+    Stop(result);
+}
+
+static void InheritedRunTest() {
+    PrepareRunMounts();
+    CHECK(!mount("tmpfs", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME, "mode=1777"));
+    std::ofstream marker("/dev/shm/marker");
+    marker << "dev shared memory";
+    marker.close();
+    CHECK(marker.good());
+    CHECK(!mkdir("/dev/shm/nested", 0755));
+    CHECK(!mount("tmpfs", "/dev/shm/nested", "tmpfs", 0, "mode=755"));
+    CHECK(!mount(nullptr, "/dev/shm/nested", nullptr, MS_UNBINDABLE, nullptr));
+    CHECK(!mount(nullptr, "/dev/shm", nullptr, MS_UNBINDABLE, nullptr));
+    CHECK(!mount(nullptr, "/run", nullptr, MS_UNBINDABLE, nullptr));
+    CheckInheritedRun();
+}
+
+static void InheritedDevShmTest(bool link) {
+    PrepareRunMounts();
+    CHECK(!mount("/run/shm", "/dev/shm", nullptr, MS_BIND, nullptr));
+    CHECK(!umount2("/run/shm", MNT_DETACH));
+    CHECK(!rmdir("/run/shm"));
+    if (link)
+        CHECK(!symlink("/dev/shm", "/run/shm"));
+    CheckInheritedRun();
+}
+
+static void DirectoryNoSpaceTest() {
+    CHECK(!mount("tmpfs", "/run", "tmpfs", 0, "nr_inodes=1"));
+    TFile run;
+    CHECK(!run.OpenDir("/run"));
+    auto error = run.MkdirAt("service", 0755);
+    CHECK(error.Errno == ENOSPC);
+    CHECK(error == EError::NoSpace);
+}
+
+static void AlternateRootRunTest() {
+    CHECK(!mkdir("/run/image", 0755));
+    CHECK(!mkdir("/run/image/run", 0755));
+    CHECK(!mkdir("/run/image/run/mount", 0755));
+    CHECK(!mount("tmpfs", "/run/image/run/mount", "tmpfs", 0, "mode=755"));
+    std::ofstream marker("/run/image/run/mount/marker");
+    marker << "image mount";
+    marker.close();
+    CHECK(marker.good());
+
+    TMountNamespace mnt;
+    mnt.Root = "/run/image";
+    mnt.IsolateRun = true;
+    mnt.RunSize = 1024 * 1024;
+    TFile root, dev;
+    TMountFd socket;
+    CHECK(!root.OpenDir(mnt.Root));
+    CHECK(!dev.OpenDir("/dev"));
+    CHECK(!mnt.MountRun(root, dev, socket));
+    CHECK(Read("/run/image/run/mount/marker") == "image mount");
+}
+
+// RunCase isolates both mount targets; retain the input tree to test MountRun itself.
+static TError RemountRun() {
+    TMountNamespace mnt;
+    mnt.Root = "/run";
+    mnt.RunSize = 1024 * 1024;
+    TMountFd root, socket;
+    TFile dev;
+    CHECK(!root.OpenDir("/run"));
+    CHECK(!dev.OpenDir("/dev"));
+    std::vector<string> paths;
+    CHECK(!root.ReadDirectory(paths));
+    CHECK(!root.MkdirAt("run", 0755));
+    for (const auto &path: paths)
+        CHECK(!root.RenameAt(path, TPath("run") / path));
+    CHECK(!chdir("/"));
+    umask(0);
+    auto error = mnt.MountRun(root, dev, socket);
+    if (error)
+        return error;
+    error = root.OpenDirAt(root, "run");
+    if (error)
+        return error;
+    return root.Move(TFile(), "/run");
+}
+
+static void RunHierarchyTest() {
+    umask(0);
+    CHECK(!mkdir("/run/service", 0750));
+    CHECK(!mkdir("/run/service/nested", 0710));
+    CHECK(!chown("/run/service/nested", 1234, 5678));
+    struct stat before, after;
+    CHECK(!stat("/run/service/nested", &before));
+    TFd marker(open("/run/service/nested/state", O_WRONLY | O_CREAT | O_EXCL, 0600));
+    CHECK(!mkfifo("/run/service/fifo", 0600));
+    CHECK(!symlink("service", "/run/link"));
+    CHECK(!symlink("missing", "/run/dangling"));
+    CHECK(!RemountRun());
+
+    CHECK(!stat("/run/service", &after));
+    CHECK(S_ISDIR(after.st_mode) && (after.st_mode & 07777) == 0750);
+    CHECK(!stat("/run/service/nested", &after));
+    CHECK(after.st_mode == before.st_mode);
+    CHECK(after.st_uid == before.st_uid && after.st_gid == before.st_gid);
+    CHECK(after.st_dev != before.st_dev);
+    for (auto path: {"/run/service/nested/state", "/run/service/fifo", "/run/link", "/run/dangling"})
+        CHECK(lstat(path, &after) < 0 && errno == ENOENT);
+}
+
+static void RunDirectoryModesTest() {
+    const std::pair<mode_t, mode_t> modes[] = {{0777, 0775}, {01777, 01777}, {0770, 0770}};
+    umask(0);
+    for (auto mode: modes)
+        CHECK(!mkdir(("/run/mode-" + std::to_string(mode.first)).c_str(), mode.first));
+    CHECK(!RemountRun());
+    for (auto mode: modes) {
+        struct stat info;
+        CHECK(!stat(("/run/mode-" + std::to_string(mode.first)).c_str(), &info));
+        CHECK(S_ISDIR(info.st_mode) && (info.st_mode & 07777) == mode.second);
+    }
+}
+
+static void RunSetgidTest() {
+    CHECK(!mkdir("/run/setgid", 0700));
+    CHECK(!chown("/run/setgid", 1234, 5678));
+    CHECK(!chmod("/run/setgid", 02770));
+    CHECK(!RemountRun());
+    struct stat info;
+    CHECK(!stat("/run/setgid", &info));
+    CHECK(S_ISDIR(info.st_mode) && (info.st_mode & 07777) == 02770);
+    CHECK(info.st_uid == 1234 && info.st_gid == 5678);
+}
+
+static void RunSpecialDirectoriesTest() {
+    for (auto path: {"/run/lock", "/run/shm"}) {
+        CHECK(!mkdir(path, 0700));
+        CHECK(!chown(path, 1234, 5678));
+        CHECK(!mkdir((string(path) + "/old").c_str(), 0700));
+    }
+    CHECK(!RemountRun());
+    CheckFreshRun("");
+    struct stat run, dev;
+    CHECK(!stat("/run/shm", &run));
+    CHECK(!stat("/dev/shm", &dev));
+    CHECK(run.st_dev == dev.st_dev && run.st_ino == dev.st_ino);
+    for (auto path: {"/run/lock/old", "/run/shm/old"})
+        CHECK(lstat(path, &run) < 0 && errno == ENOENT);
+}
+
+static void RunDirectoryLimitTest() {
+    for (unsigned i = 0; i < 99; ++i)
+        CHECK(!mkdir(("/run/dir-" + std::to_string(i)).c_str(), 0755));
+    CHECK(!RemountRun());
+    struct stat info;
+    for (unsigned i = 0; i < 99; ++i) {
+        CHECK(!stat(("/run/dir-" + std::to_string(i)).c_str(), &info));
+        CHECK(S_ISDIR(info.st_mode));
+    }
+}
+
+static void RunDirectoryThresholdTest() {
+    for (unsigned i = 0; i < 100; ++i)
+        CHECK(!mkdir(("/run/dir-" + std::to_string(i)).c_str(), 0755));
+    auto error = RemountRun();
+    CHECK(error && error.Text.find("Too many subdirectories in /run") != string::npos);
+}
+
+static void RunNestedBoundaryTest() {
+    CHECK(!mkdir("/run/service", 0755));
+    for (unsigned i = 0; i < 98; ++i)
+        CHECK(!mkdir(("/run/service/dir-" + std::to_string(i)).c_str(), 0755));
+    CHECK(!RemountRun());
+    struct stat info;
+    for (unsigned i = 0; i < 98; ++i) {
+        CHECK(!stat(("/run/service/dir-" + std::to_string(i)).c_str(), &info));
+        CHECK(S_ISDIR(info.st_mode));
+    }
+}
+
+static void RunNestedLimitTest() {
+    CHECK(!mkdir("/run/service", 0755));
+    for (unsigned i = 0; i < 99; ++i)
+        CHECK(!mkdir(("/run/service/dir-" + std::to_string(i)).c_str(), 0755));
+    auto error = RemountRun();
+    CHECK(error && error.Text.find("Too many subdirectories in /run") != string::npos);
+}
+
+static void RunSpecialLimitTest() {
+    for (unsigned i = 0; i < 98; ++i)
+        CHECK(!mkdir(("/run/dir-" + std::to_string(i)).c_str(), 0755));
+    CHECK(!mkdir("/run/lock", 0700));
+    CHECK(!mkdir("/run/shm", 0700));
+    auto error = RemountRun();
+    CHECK(error && error.Text.find("Too many subdirectories in /run") != string::npos);
 }
 
 static void PrepareInheritedDev() {
@@ -1041,7 +1327,22 @@ static const TCase Cases[] = {{"true", TrueTest}, {"exit_status", ExitTest}, {"s
                               {"device_node_thread_fd", DeviceThreadFdTest},
                               {"device_parent_rejects_symlinks", DeviceParentSymlinkTest},
                               {"temporary_root_mounts_devices_symlinks", RootTest},
-                              {"fresh_run_discards_inherited_mounts", FreshRunTest},
+                              {"run_inherits_parent", InheritedRunTest},
+                              {"run_inherits_symlink_shm", [] { InheritedDevShmTest(true); }},
+                              {"run_inherits_dev_shm_without_run_shm", [] { InheritedDevShmTest(false); }},
+                              {"directory_creation_reports_no_space", DirectoryNoSpaceTest},
+                              {"run_copies_parent_mounts", [] { FreshRunTest(false); }},
+                              {"run_copies_unbindable_mount", [] { FreshRunTest(true); }},
+                              {"run_copies_alternate_root_mounts", AlternateRootRunTest},
+                              {"run_recreates_hierarchy_and_ownership", RunHierarchyTest},
+                              {"run_directory_write_permissions", RunDirectoryModesTest},
+                              {"run_preserves_setgid", RunSetgidTest},
+                              {"run_recreates_special_directories", RunSpecialDirectoriesTest},
+                              {"run_directory_limit_allows_99", RunDirectoryLimitTest},
+                              {"run_directory_limit_rejects_100", RunDirectoryThresholdTest},
+                              {"run_directory_limit_allows_99_nested", RunNestedBoundaryTest},
+                              {"run_directory_limit_rejects_100_nested", RunNestedLimitTest},
+                              {"run_directory_limit_counts_specials", RunSpecialLimitTest},
                               {"fresh_dev_masks_kcore", FreshDevTest},
                               {"devpts_ptmx_defaults", PtmxTest},
                               {"triple_fork_nested_pid_namespace", TripleTest},

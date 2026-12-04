@@ -78,6 +78,9 @@ public:
     bool IsMountPoint() const;
     TError Dup(const TFile &other);
     TError OpenHow(int dirFd, const TPath &path, const struct open_how &how);
+    TError OpenHow(const TFile &dir, const TPath &path, const struct open_how &how) {
+        return OpenHow(dir.Fd, path, how);
+    }
     TError OpenInRoot(const TFile &root, const TPath &path, int flags);
     TError OpenAt(const TFile &dir, const TPath &path, int flags, int mode = 0);
     TError OpenDirAt(const TFile &dir, const TPath &path);
@@ -97,6 +100,7 @@ public:
     TError RemoveAt(const TPath &path) const;
     TError RemoveAllAtInterruptible(const TPath &path, std::atomic_bool &interrupt, bool doumount) const;
     TError ReadDirectory(std::vector<std::string> &result) const;
+    TError ListSubdirs(std::vector<std::string> &result) const;
     TError RenameAt(const TPath &oldpath, const TPath &newpath) const;
     TError HardlinkAt(const TPath &path, const TFile &target, const TPath &target_path = "") const;
     TError SymlinkAt(const TPath &path, const TPath &target) const;
@@ -110,6 +114,7 @@ public:
     TError ChownAt(const TPath &path, const TCred &cred) const {
         return ChownAt(path, cred.GetUid(), cred.GetGid());
     }
+    TError ChmodAt(const TPath &path, mode_t mode) const;
     TError SetXAttr(const std::string &name, const std::string &value) const;
     TError Chdir() const;
     TError ClearDirectory() const;
@@ -117,6 +122,7 @@ public:
     bool IsDirectory() const;
     TError Stat(struct stat &st) const;
     TError StatAt(const TPath &path, bool follow, struct stat &st) const;
+    bool IsDirectoryAt(const TPath &path, bool follow) const;
     bool ExistsAt(const TPath &path) const;
 
     uint32_t FsType() const;

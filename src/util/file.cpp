@@ -477,7 +477,7 @@ TError TFile::MkdirAt(const TPath &path, int mode) const {
         return TError(EError::InvalidPath, "Absolute path {}", path.Path);
     if (mkdirat(Fd, path.c_str(), mode)) {
         int eno = errno;
-        return TError(EError::Unknown, eno, "Cannot mkdirat {} {}", RealPath(), path);
+        return TError(eno == ENOSPC ? EError::NoSpace : EError::Unknown, eno, "Cannot mkdirat {} {}", RealPath(), path);
     }
     return OK;
 }
@@ -582,6 +582,29 @@ TError TFile::ReadDirectory(std::vector<std::string> &result) const {
     return OK;
 }
 
+TError TFile::ListSubdirs(std::vector<std::string> &result) const {
+    result.clear();
+
+    int fd = fcntl(Fd, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0)
+        return TError::System("fcntl(_, F_DUPFD_CLOEXEC)");
+
+    auto dir = fdopendir(fd);
+    if (!dir) {
+        close(fd);
+        return TError::System("fdopendir");
+    }
+
+    struct dirent *de;
+    while ((de = readdir(dir))) {
+        if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..") &&
+            (de->d_type == DT_DIR || (de->d_type == DT_UNKNOWN && IsDirectoryAt(de->d_name, false))))
+            result.push_back(std::string(de->d_name));
+    }
+    closedir(dir);
+    return OK;
+}
+
 TError TFile::RenameAt(const TPath &oldpath, const TPath &newpath) const {
     if (oldpath.IsAbsolute())
         return TError(EError::InvalidPath, "Absolute path {}", oldpath.Path);
@@ -609,6 +632,16 @@ TError TFile::ChownAt(const TPath &path, uid_t uid, gid_t gid) const {
         return TError(EError::InvalidPath, "Absolute path {}", path.Path);
     if (fchownat(Fd, path.c_str(), uid, gid, AT_SYMLINK_NOFOLLOW))
         return TError::System("Cannot chownat {} {}", RealPath(), path);
+    return OK;
+}
+
+TError TFile::ChmodAt(const TPath &path, mode_t mode) const {
+    if (path.IsAbsolute())
+        return TError(EError::InvalidPath, "Absolute path {}", path.Path);
+    if (fchmodat(Fd, path.c_str(), mode, 0)) {
+        int eno = errno;
+        return TError(EError::Unknown, eno, "Cannot chmodat {} {} ", RealPath(), Fd);
+    }
     return OK;
 }
 
@@ -646,6 +679,11 @@ TError TFile::StatAt(const TPath &path, bool follow, struct stat &st) const {
     if (fstatat(Fd, path.c_str(), &st, AT_EMPTY_PATH | (follow ? 0 : AT_SYMLINK_NOFOLLOW)))
         return TError::System("Cannot fstatat {} {}", RealPath(), path);
     return OK;
+}
+
+bool TFile::IsDirectoryAt(const TPath &path, bool follow) const {
+    struct stat st;
+    return !StatAt(path, follow, st) && S_ISDIR(st.st_mode);
 }
 
 bool TFile::ExistsAt(const TPath &path) const {

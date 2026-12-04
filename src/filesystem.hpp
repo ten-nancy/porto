@@ -49,6 +49,7 @@ public:
     std::vector<TBindMount> BindMounts;
     std::map<TPath, TPath> Symlink;
     bool BindPortoSock;
+    bool IsolateRun = false;
     uint64_t RunSize;
     std::string Systemd;
 
@@ -73,6 +74,7 @@ public:
     TError CleanRoot(const TMountFd &rootFd);
     TError MountDev(const TFile &rootFd, TMountFd &devFd);
     TError MountRun(const TFile &rootFd, const TFile &devFd, TMountFd &portoSock);
+    TError MountFilesystems(const TMountFd &rootFd, TMountFd &portoSock);
     TError MountProcSys(const TFile &rootFd, TMountFd &procFd, TMountFd &sysFd);
     TError MountTraceFs(const TFile &sysFd, TMountFd &traceFd);
     TError ProtectProc(const TFile &rootFd, const TFile &procFd);

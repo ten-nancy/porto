@@ -49,7 +49,7 @@ static unsigned ReadControl(int fd) {
 }
 
 static int MountFuse() {
-    CHECK(!mkdir(MountPoint, 0755));
+    CHECK(!mkdir(MountPoint, 0755) || errno == EEXIST);
     int fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
     CHECK(fd >= 0);
     char options[128];
