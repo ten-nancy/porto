@@ -612,52 +612,41 @@ static TError CopyRunDirectories(const TFile &rootFd, const TFile &run) {
     return OK;
 }
 
-static TError OpenRunMounts(const TFile &rootFd, const TPath &runPath,
-                            std::vector<std::pair<TPath, TMountFd>> &sources) {
-    std::vector<TMount> mounts;
-    auto error = TPath::ListAllMounts(mounts);
-    if (error)
-        return error;
-    std::sort(mounts.begin(), mounts.end(), [](const TMount &a, const TMount &b) { return a.Target < b.Target; });
+static TError MoveRunMounts(std::vector<TMount> &mounts, const TFile &oldRun, const TFile &run) {
+    // Keep each mount's entire subtree adjacent, including names with punctuation.
+    std::sort(mounts.begin(), mounts.end(),
+              [](const TMount &a, const TMount &b) { return a.Target.ToString() + "/" < b.Target.ToString() + "/"; });
+    TPath moved;
     for (const auto &mount: mounts) {
-        auto path = runPath.InnerPath(mount.Target, false);
-        if (path.IsEmpty() || path == "." || path == "lock")
+        const auto &path = mount.Target;
+        if (path.IsEmpty() || path == "." || path == "lock" || (!moved.IsEmpty() && path.IsInside(moved)))
             continue;
-        TFile file;
-        error = file.OpenHow(rootFd, TPath("run") / path, {O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS});
+        TMountFd source;
+        auto error = source.OpenHow(oldRun, path, {O_PATH | O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS});
         if (error && (error.Errno == ENOENT || error.Errno == ENOTDIR || error.Errno == ELOOP))
             continue;
         if (error)
             return error;
         int mountId;
-        error = file.GetMountId(mountId);
+        error = source.GetMountId(mountId);
         if (error)
             return error;
         if (mountId != mount.MountId)
             continue;
-        sources.emplace_back(path, TMountFd());
-        error = sources.back().second.Clone(file, "", false);
-        if (error)
-            return error;
-    }
-    return OK;
-}
-
-static TError CopyRunMounts(std::vector<std::pair<TPath, TMountFd>> &sources, const TFile &run) {
-    for (auto &source: sources) {
         TFile dir;
-        auto error = dir.CreateDirAllAt(run, source.second.IsDirectory() ? source.first : source.first.DirName(),
-                                        {0755, TCred(0, 0), RESOLVE_NO_SYMLINKS});
+        error = dir.CreateDirAllAt(run, source.IsDirectory() ? path : path.DirName(),
+                                   {0755, TCred(0, 0), RESOLVE_NO_SYMLINKS});
         if (error)
             return error;
-        if (!source.second.IsDirectory()) {
-            error = dir.MkfileAt(source.first.BaseName(), 0);
+        if (!source.IsDirectory()) {
+            error = dir.MkfileAt(path.BaseName(), 0);
             if (error && error.Errno != EEXIST)
                 return error;
         }
-        error = source.second.Move(run, source.first);
+        error = source.Move(run, path);
         if (error)
             return error;
+        moved = path;
     }
     return OK;
 }
@@ -695,14 +684,7 @@ static TError MountRunSpecials(const TFile &run, TMountFd &portoSock) {
 
 TError TMountNamespace::MountRun(const TFile &rootFd, const TFile &devFd, TMountFd &portoSock) {
     TMountFd run;
-    std::vector<std::pair<TPath, TMountFd>> sources;
-    TError error;
-    if (IsolateRun && !InsideUserNs) {
-        error = OpenRunMounts(rootFd, Root / "run", sources);
-        if (error)
-            return error;
-    }
-    error = CleanRun(rootFd);
+    auto error = CleanRun(rootFd);
     if (error)
         return error;
     error = run.Create("tmpfs", MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME,
@@ -723,11 +705,47 @@ TError TMountNamespace::MountRun(const TFile &rootFd, const TFile &devFd, TMount
     error = MountRunSpecials(run, portoSock);
     if (error)
         return error;
-    error = BindMount(run, "shm", devFd, "shm",
-                      {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME, MOUNT_ATTR__ATIME, 0}, false);
+    return BindMount(run, "shm", devFd, "shm",
+                     {MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME, MOUNT_ATTR__ATIME, 0}, false);
+}
+
+TError TMountNamespace::RemountRun(const TFile &rootFd, const TFile &devFd, TMountFd &portoSock) {
+    std::vector<TMount> mounts;
+    auto error = TPath::ListAllMounts(mounts);
     if (error)
         return error;
-    return CopyRunMounts(sources, run);
+    for (auto &mount: mounts)
+        mount.Target = (Root / "run").InnerPath(mount.Target, false);
+
+    TMountFd oldRun;
+    TFile tmp, run;
+    error = oldRun.OpenDirAt(rootFd, "run");
+    if (error)
+        return error;
+    error = tmp.OpenInRoot(rootFd, "tmp", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (error)
+        return error;
+    error = oldRun.Move(tmp, "");
+    if (error)
+        return error;
+
+    error = MountRun(rootFd, devFd, portoSock);
+    if (error)
+        return error;
+    error = run.OpenDirAt(rootFd, "run");
+    if (error)
+        return error;
+    error = MoveRunMounts(mounts, oldRun, run);
+    if (error)
+        return error;
+
+    error = oldRun.Chdir();
+    if (error)
+        return error;
+    error = TPath(".").Umount(UMOUNT_NOFOLLOW | MNT_DETACH);
+    if (error)
+        return error;
+    return TPath("/").Chdir();
 }
 
 TError TMountNamespace::MountProcSys(const TFile &rootFd, TMountFd &procFd, TMountFd &sysFd) {
@@ -810,22 +828,23 @@ TError TMountNamespace::OpenBindSources(std::vector<std::pair<const TBindMount *
 
 TError TMountNamespace::MountFilesystems(const TMountFd &rootFd, TMountFd &portoSock) {
     TError error;
-    if (RootRo) {
-        error = rootFd.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
+    const bool inheritRun = !InsideUserNs && Root.IsRoot() && !IsolateRun;
+    const bool remountRun = !InsideUserNs && Root.IsRoot() && IsolateRun;
+    bool cloneSocket = BindPortoSock && !inheritRun;
+    if (cloneSocket && remountRun) {
+        TFile socket;
+        error = socket.OpenHow(AT_FDCWD, PORTO_SOCKET_PATH, {O_PATH | O_CLOEXEC | O_NOFOLLOW, 0, 0});
         if (error)
             return error;
+        cloneSocket = !socket.IsMountPoint();
     }
-
-    const bool inheritRun = !InsideUserNs && Root.IsRoot() && !IsolateRun;
-    if (!InsideUserNs && Root.IsRoot() && IsolateRun) {
-        // Clear unbindable flags while preserving existing slave links.
-        for (uint64_t propagation: {MS_SHARED, MS_SLAVE}) {
-            error = rootFd.SetPropagation(propagation, true);
+    if (cloneSocket) {
+        if (remountRun) {
+            // Only the discarded /run root needs to be bindable for an ordinary socket.
+            error = SetMountAttr(rootFd, "run", {0, 0, MS_PRIVATE}, false);
             if (error)
                 return error;
         }
-    }
-    if (BindPortoSock && !inheritRun) {
         error = portoSock.Clone(TFile(), PORTO_SOCKET_PATH, false);
         if (error)
             return error;
@@ -842,6 +861,8 @@ TError TMountNamespace::MountFilesystems(const TMountFd &rootFd, TMountFd &porto
     if (error)
         return error;
 
+    if (remountRun)
+        return RemountRun(rootFd, DevMount, portoSock);
     if (!inheritRun)
         return MountRun(rootFd, DevMount, portoSock);
     return OK;
@@ -874,6 +895,12 @@ TError TMountNamespace::Setup() {
     error = OpenBindSources(sources);
     if (error)
         return error;
+
+    if (RootRo) {
+        error = rootFd.SetAttr(MOUNT_ATTR_RDONLY, 0, false);
+        if (error)
+            return error;
+    }
 
     error = MountFilesystems(rootFd, portoSock);
     if (error)

@@ -656,8 +656,12 @@ static void PrepareRunMounts() {
     covered << "covered mount";
     covered.close();
     CHECK(covered.good());
+    CHECK(!mkdir("/run/covered-other", 0755));
+    CHECK(!mount("tmpfs", "/run/covered-other", "tmpfs", 0, "mode=755"));
     CHECK(!mkdir("/run/portorun-service", 0755));
     CHECK(!mkdir("/run/portorun-service/nested", 0755));
+    // Only the visible top of this stack should be moved.
+    CHECK(!mount("tmpfs", "/run/portorun-service/nested", "tmpfs", 0, "mode=755"));
     CHECK(!mount("tmpfs", "/run/portorun-service/nested", "tmpfs", 0, "mode=755"));
     CHECK(!mkdir("/run/portorun-service/nested/child", 0755));
     CHECK(!mount("tmpfs", "/run/portorun-service/nested/child", "tmpfs", 0, "mode=755"));
@@ -684,8 +688,12 @@ static void PrepareRunMounts() {
 
 static void FreshRunTest(bool unbindable) {
     auto before = MountState();
+    CHECK(!mount("tmpfs", "/tmp", "tmpfs", 0, "mode=1777"));
+    CHECK(!mkdir("/tmp/parent-only", 0755));
     PrepareRunMounts();
     if (unbindable) {
+        CHECK(!mount(PORTO_SOCKET_PATH, PORTO_SOCKET_PATH, nullptr, MS_BIND, nullptr));
+        CHECK(!mount(nullptr, PORTO_SOCKET_PATH, nullptr, MS_UNBINDABLE, nullptr));
         CHECK(!mount(nullptr, "/run/portorun-service/nested", nullptr, MS_UNBINDABLE, nullptr));
         CHECK(!mount(nullptr, "/run", nullptr, MS_UNBINDABLE, nullptr));
     }
@@ -704,6 +712,9 @@ static void FreshRunTest(bool unbindable) {
     CHECK(Read(root + PORTO_SOCKET_PATH) == "file mount");
     CHECK(TPath("/dev").IsSameInode(root + "/dev"));
     CHECK(TPath("/dev/pts").IsSameInode(root + "/dev/pts"));
+    CHECK(TPath("/tmp").IsSameInode(root + "/tmp"));
+    CHECK(!access((root + "/tmp/parent-only").c_str(), F_OK));
+    CHECK(TPath("/run/covered-other").IsSameInode(root + "/run/covered-other"));
     CHECK(Read(root + "/run/portorun-service/nested/marker") == "parent mount");
     CHECK(Read(root + "/run/portorun-service/nested/child/marker") == "nested mount");
     CHECK(Read(root + "/run/portorun-file") == "file mount");
@@ -795,7 +806,9 @@ static void DirectoryNoSpaceTest() {
 
 static void AlternateRootRunTest() {
     CHECK(!mkdir("/run/image", 0755));
+    CHECK(!mkdir("/run/image/tmp", 01777));
     CHECK(!mkdir("/run/image/run", 0755));
+    CHECK(!mount("tmpfs", "/run/image/run", "tmpfs", 0, "mode=755"));
     CHECK(!mkdir("/run/image/run/mount", 0755));
     CHECK(!mount("tmpfs", "/run/image/run/mount", "tmpfs", 0, "mode=755"));
     std::ofstream marker("/run/image/run/mount/marker");
@@ -811,7 +824,7 @@ static void AlternateRootRunTest() {
     TMountFd socket;
     CHECK(!root.OpenDir(mnt.Root));
     CHECK(!dev.OpenDir("/dev"));
-    CHECK(!mnt.MountRun(root, dev, socket));
+    CHECK(!mnt.RemountRun(root, dev, socket));
     CHECK(Read("/run/image/run/mount/marker") == "image mount");
 }
 
