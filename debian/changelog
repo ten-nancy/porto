@@ -1,3 +1,12 @@
+porto (5.4.1) unstable; urgency=low
+  [ ovov ]
+      filesystem: move run mounts
+      container, filesystem: inherit /dev
+      container, filesystem: inherit /run
+  last commit: 9a7d1ab603e1024b24edeb0216507037ff508db6
+
+ -- Porto Team <porto@yandex-team.ru>  Fri, 04 Dec 2026 10:55:52 -0000
+
 porto (5.4.0) unstable; urgency=low
   [ ovov ]
       porto: pod-level userns
